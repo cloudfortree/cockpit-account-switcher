@@ -6,71 +6,59 @@
 
 - [活跃会话排空核查载荷](#活跃会话排空核查载荷)
 - [切号前双重核验载荷](#切号前双重核验载荷)
+- [可选持久化桥接适配](#可选持久化桥接适配)
 - [候选账号排序公式](#候选账号排序公式)
 - [桌面实例切号重启流程](#桌面实例切号重启流程)
 - [长驻服务状态同步](#长驻服务状态同步)
-- [可选持久化桥接适配](#可选持久化桥接适配)
 - [全池不可用状态与恢复时间](#全池不可用状态与恢复时间)
 
 ## 活跃会话排空核查载荷
 
-1. **宿主进程树自保护**：确认待切换的 `--platform` 不是当前编排代理自身正在运行的宿主平台（脚本在 GUI 过滤前先检查调用者祖先进程，涵盖桌面 GUI 与 CLI/daemon 宿主；命中或系统进程枚举失败均以退出码 `3` 阻断，且不可由 `--ignore-running` 绕过）。
-2. **核查客户端风险与在途会话**：
-   - 先通过当前客户端或可选桥接的只读接口核查同账号活跃会话与实时限额（不触发提前自动恢复）：
-     - **无自动扣费 `Credit` 风险（含仅持未兑换重置卡）**：等待同账号其余运行中会话自然完成并产出结果。
-     - **已开启自动扣费 `Credit` 风险且任一套餐周期窗口归零**（或脚本返回 `creditBurnWarning: true`）：停止派发新请求，在用户与宿主授权范围内暂停或中断已核实属于该耗尽账号、仍在继续扣费的在途会话，复查排空确认空闲后再切号；若脚本返回 `creditRiskStatus: "unknown"`，先通过客户端只读核验补齐风险判断再决定等待或止损。
-3. **执行本地会话排空探测**（基于已加载 `SKILL.md` 所在目录定位脚本，不写死特定宿主路径）：
-   ```powershell
-   # PowerShell 示例（在技能根目录执行，或将 $SkillRoot 设为已加载 SKILL.md 所在目录）
-   $SkillRoot = (Get-Location).Path
-   $ScriptPath = Join-Path $SkillRoot "scripts\cockpit_switch.mjs"
-   $Platform = "codex"
-   node $ScriptPath drain-check --platform $Platform --active-window-sec 1800
-   ```
-   ```bash
-   # POSIX Shell 示例（在技能根目录执行）
-   node scripts/cockpit_switch.mjs drain-check --platform codex --active-window-sec 1800
-   ```
-   - **内置本地探测平台（`probeSupported: true`）**：
-     - `codex`：扫描 `$CODEX_HOME/sessions` 近期 `rollout-*.jsonl`（按 `threadId` 去重取最新，扫描深度上限 6 层）及可选 `--mcp-log-dir`；目录超深、读取失败或文件读取异常均记入 `probeErrors` 并以退出码 `3`（`drain_probe_failed`）阻断。
-     - `antigravity` / `antigravity_ide`：具备严格本地回环 `$ANTIGRAVITY_LS_ADDRESS` 与 `$ANTIGRAVITY_CSRF_TOKEN` 时依次请求 `GetAllCascadeTrajectories` 与 `ListConversations`（两个请求均强制 `redirect: "error"` 禁止重定向越界，且不输出用户对话标题）。
-     - `claude_manager`：扫描 `~/.claude/projects` 近期 `.jsonl` 会话文件（该平台扫描窗口上限为 `300` 秒，输出 `effectiveActiveWindowSec: 300`）。
-   - **无内置本地探测的平台（`probeSupported: false`、`drainState: "unverified"`）**：默认 `clearToSwitch: false` 并以退出码 `3`（`drain_unverified`）阻断自动切号，防止把“未检测到”误判为“已确认空闲”；可传入 `--process-names` 探测活跃 CLI 进程，或在人工/宿主侧确认同账号确无在途请求后再传 `--ignore-running`。
+常规归零按[主技能](../SKILL.md#常规自动切号)一次确认、一步切号。`switch` 先检查调用者祖先进程，再在配额刷新前、写盘前各核查一次排空。宿主自身进程树（含 GUI、CLI、daemon）命中或进程枚举失败均以退出码 `3` 阻断，`--ignore-running` 无法绕过宿主保护。
+
+- 已知有在途请求时，只核查同账号相关会话。无自动扣费风险（含仅持未兑换重置卡）时等待自然结束。
+- 已开启自动扣费且套餐归零，或出现 `creditBurnWarning: true` 时，停止派发。在用户与宿主授权范围内暂停或中断已核实仍在扣费的同账号会话，确认空闲后再切号。`creditRiskStatus: "unknown"` 时先只读核实风险。
+- 仅在手动巡检、排障或非零退出后单独探测，例如在技能根目录运行 `node scripts/cockpit_switch.mjs drain-check --platform codex --active-window-sec 1800`。确认空闲需要 `drainState === "confirmed_clear"` 且 `clearToSwitch === true`。
+
+- **内置本地探测平台（`probeSupported: true`）**：
+  - `codex`：扫描 `$CODEX_HOME/sessions` 近期 `rollout-*.jsonl`（按 `threadId` 去重取最新，扫描深度上限 6 层）及可选 `--mcp-log-dir`；目录超深、读取失败或文件读取异常均记入 `probeErrors` 并以退出码 `3`（`drain_probe_failed`）阻断。
+  - `antigravity` / `antigravity_ide`：具备严格本地回环 `$ANTIGRAVITY_LS_ADDRESS` 与 `$ANTIGRAVITY_CSRF_TOKEN` 时依次请求 `GetAllCascadeTrajectories` 与 `ListConversations`（两个请求均强制 `redirect: "error"` 禁止重定向越界，且不输出用户对话标题）。
+  - `claude_manager`：扫描 `~/.claude/projects` 近期 `.jsonl` 会话文件（该平台扫描窗口上限为 `300` 秒，输出 `effectiveActiveWindowSec: 300`）。
+- **无内置本地探测的平台（`probeSupported: false`、`drainState: "unverified"`）**：默认 `clearToSwitch: false` 并以退出码 `3`（`drain_unverified`）阻断自动切号，防止把“未检测到”误判为“已确认空闲”；可传入 `--process-names` 探测活跃 CLI 进程，或在人工/宿主侧确认同账号确无在途请求后再传 `--ignore-running`。
 
 ## 切号前双重核验载荷
 
-确认全部同账号活跃对话已排空（`drainState === "confirmed_clear"`、`clearToSwitch === true`）后，执行身份与实时配额复核：
+- **客户端**。一次只读获取生效邮箱、套餐、工作空间 UUID（如适用）、周期余量与附加 `Credit` 开关。传 `--from-email` 和 `--from-workspace-id`（如 `rateLimits.accountId`）。已知原 Cockpit 账号 ID 时另传 `--from-account-id`。身份无法核实时暂停自动切号。
+- **观察起点**。把发起上述读取时的时间戳、`waiting_quota` 触发时间或已有 `observedAtIso` 传给 `--observed-at`。缺失时按脚本启动时刻和来源身份兜底。不要为获取时间戳额外刷新全池，也不要用 `latestSwitchAtIso` 代替读取起点。
+- **来源与竞争**。客户端已确认归零且缓存可能滞后时追加 `--current-exhausted`。省略 Cockpit ID 时，脚本按唯一工作空间或唯一邮箱定位原号，从自动与指定目标中排除。写盘前按平台持锁复查排空、身份和[切号记录](protocol-and-quotas.md#切号观察与互斥)。期间有人手动切号、其他对话先切或切回原号时均不覆写，`--to` 也不例外。
 
-1. **客户端侧核验**：读取当前客户端的生效邮箱、套餐类型、工作空间 UUID（如多工作空间平台）及实时周期窗口余量与附加 `Credit` 开关；无独立客户端接口的平台可先运行 `node scripts/cockpit_switch.mjs status --platform <platform> --refresh` 查看 `currentAccount`（注：`--refresh` 会向 Cockpit 请求实时配额，不发出切号指令）。只要任一套餐周期窗口 `usedPercent >= 100`，即使服务端未报限流且持有 `Credit`，也判定原号已耗尽。
-2. **Cockpit 侧单步核验与自动切号（默认直接 `--allow-switch`）**：
-   ```powershell
-   # PowerShell 示例（在技能根目录执行）
-   $SkillRoot = (Get-Location).Path
-   $ScriptPath = Join-Path $SkillRoot "scripts\cockpit_switch.mjs"
-   $Platform = "codex"
-   $FromAccountId = "<exhaustedCockpitId>"
-   $WorkspaceId = "<workspaceUuid>"
-   $FromEmail = "<email>"
-   $Strategy = "nearest-deadline"
-   node $ScriptPath switch --platform $Platform --from-account-id $FromAccountId --from-workspace-id $WorkspaceId --from-email $FromEmail --strategy $Strategy --allow-switch
-   ```
-   ```bash
-   # POSIX Shell 示例（在技能根目录执行）
-   node scripts/cockpit_switch.mjs switch --platform codex \
-     --from-account-id "$EXHAUSTED_ACCOUNT_ID" \
-     --from-workspace-id "$WORKSPACE_ID" \
-     --from-email "$FROM_EMAIL" \
-     --strategy nearest-deadline --allow-switch
-   ```
-   （非多工作空间平台可省略 `--from-workspace-id`；客户端已确认归零而 Cockpit 缓存滞后时追加 `--current-exhausted`，即使发生外部切号也持续排除 `--from-account-id` 原号；排障预览传 `--dry-run`，包括 `already_switched_externally` 在内均仅返回条件式 `onSuccessfulSwitch`。）
-   - **`already_switched_externally`**：已唯一证明新激活账号 `usable === true` 且刷新期间本地身份稳定，跳至 [长驻服务状态同步](#长驻服务状态同步)（若外部切入已耗尽或纯 `Credit` 账号，脚本自动进入 Gate 3 改选其他健康套餐号并附 `externalSwitchLandedOnUnusable: true`；若为过期摘要须先核验实时额度再续跑）。
-   - **`external_identity_mismatch` / `switch_receipt_unconfirmed`**（退出码 `1`）：客户端身份或同身份多工作空间（含 3 个及以上同身份工作空间缺少正向 UUID 映射、或反向工作空间冲突）无法唯一匹配，刷新期间本地身份消失/变更，或切号回执未获确认/目标字段冲突/分发超时；仅执行只读身份与额度核验，不触发自动唤醒或重复写入。
-   - **`current_account_still_usable`**：原账号套餐周期额度已恢复且本地身份稳定，无需切号，直接恢复受限会话（含 `creditGuardNote` / `staleQuotaNote` 时主动复核实时周期窗口）。
-   - **`switched: true`**：凭据回执确认且写盘前二次排空（含相同 Credit 风险分流）、二次身份核验与桌面端重启已完成，进入 [长驻服务状态同步](#长驻服务状态同步)。
+```powershell
+# 在技能根目录执行，使用客户端实时身份。已知原 Cockpit 账号 ID 时追加 --from-account-id
+node scripts/cockpit_switch.mjs switch --platform codex --observed-at $ObservedAt --from-email $FromEmail --from-workspace-id $WorkspaceId --allow-switch
+```
+
+| 结果 | 处置 |
+| :--- | :--- |
+| `already_switched_externally` | 退出码 `0`，`switched: false`。观察到当前生效账号实时可用，核对后[同步认证](#长驻服务状态同步)。`--dry-run` 仅提供 `onSuccessfulSwitch` 预览。 |
+| `external_switch_detected` | 退出码 `1`，`switched: false`。查看 `switchDetected`、`localClientIdentity` 和 `currentAccount`。当前号已耗尽、仅有 Credit 或实时额度未核实，暂停派发并报告，等待决定，禁止自动改选或消费 Credit。 |
+| `current_account_still_usable` | 原号恢复，核对过期摘要或扣费风险提示后继续原会话。 |
+| `switched: true` | 退出码 `0` 时同步认证。退出码 `4` 时凭据已落盘，仅修复[桌面重启](#桌面实例切号重启流程)，禁止重切。 |
+| `external_identity_mismatch` / `switch_receipt_unconfirmed` | 退出码 `1`。多工作空间无法唯一匹配、身份变更或回执不明时只读核验账号、工作空间及额度，禁止自动唤醒或重复写入。 |
+
+## 可选持久化桥接适配
+
+以下示例适用于兼容 Codex `app-server` 的持久化桥接。以宿主工具参数定义为准，未配置桥接时使用客户端自身的认证重载能力。
+
+1. **切号前只读一次**。调用 `codex_account({ includeIdentity: true, includeRateLimits: true, reconcileQuota: false })`。空参数可能只返回套餐类型，缺字段先核对参数。复用本轮结果直接切号，无需重复排查、刷新全池或拉取无过滤会话列表。
+2. **成功且摘要新鲜**。退出码 `0`，已切号或确认健康外切，无 `staleQuotaNote` 且 `summaryStale !== true` 时，同一轮先 `codex_reconnect({})`，再调用一次 `codex_account({ includeIdentity: true, includeRateLimits: true })` 核对身份和限额并对账恢复（此示例默认 `reconcileQuota: true`，其他桥接按需显式开启）。用 `codex_status({ threadId })` 查看原会话。无需再加一轮只读查询，已 `running` 时跟进现有 Turn。
+3. **摘要过期或非零退出排障**。先用第 1 步参数只读核验，查询相关会话时传 `{ threadId, reconcileQuota: false, waitSeconds: 0 }`。查明阻断原因并确认生效身份与实时周期额度健康后再允许对账，按[会话状态](#长驻服务状态同步)恢复。
+4. **空闲重连报活跃残留**。用排空诊断与定向状态查询确认无真实在途请求后，使用桥接支持的取消订阅或释放线程接口，再重试重连。仍失败时报告并按桥接文档重启服务，不强制终止未知进程。
 
 ## 候选账号排序公式
 
-`cockpit_switch.mjs` 平等支持三类自动排序策略及显式目标指定（若用户指定了选号条件则严格按指定项传参；未指定时默认 `nearest-deadline`）。在所有自动排序策略中，**新鲜配额摘要（`summaryStale !== true`）始终优先于过期摘要（`summaryStale: true`）**：
+`switch`（含 `--dry-run`）先读全池缓存，再实时核实当前号、本地身份匹配号和来源号。指定 `--to` 时只额外刷新目标。自动选号还刷新异常或过期摘要、归零且重置时间不完整的账号。进入实时刷新阶段和每批重排前按最新时刻补刷已到重置时间的归零账号。
+
+按用户指定策略排序，默认 `nearest-deadline`，新鲜摘要优先。每批最多核实两个领先的缓存候选，刷新后重排，直至第一名已实时核实可用。没有候选时补刷剩余账号再判断全池状态。`status --refresh` 始终请求全池实时刷新。
 
 | 策略参数 | 排序目标与数学定义 | 典型适用场景 |
 | :--- | :--- | :--- |
@@ -110,7 +98,7 @@ Cockpit `switch` 确认凭据已落盘并完成桌面实例按原态重启后，
 
 - **单次 CLI 进程**：下次调用自动读取新凭据；若上一步因过期摘要（`staleQuotaNote`）切入，先核实实时周期额度再继续派发任务。
 - **桌面 IDE / 客户端**：确认桌面实例按重启回执完成重载并核对已切换至目标健康账号后，按原任务进度继续推进未完成步骤。
-- **持久化后台守护 / MCP 桥接**：通过宿主提供的认证重载/重连接口刷新内存凭据，核验新身份与实时周期额度后，按会话终态分流继续任务：
+- **长驻服务**。按[桥接适配](#可选持久化桥接适配)在重连同轮核验并恢复，按原会话状态继续。
 
 | 重载后会话状态 | 推荐动作 |
 | :--- | :--- |
@@ -119,18 +107,6 @@ Cockpit `switch` 确认凭据已落盘并完成桌面实例按原态重启后，
 | 已完成，且原任务全部结束 | 正常整理交付结果 |
 | 因限额挂起或因止损中断，且存在未完成任务/Goal | 优先通过宿主恢复机制激活，或发送简短续跑指令（如 `"继续任务"`），不重发前序长段消息 |
 | 存在业务侧待确认/待输入项 | 沿原业务流程响应 |
-
-## 可选持久化桥接适配
-
-本节仅适用于**宿主已配置持久化 Codex `app-server` MCP 桥接**的场景；未安装或不使用该类桥接的宿主可直接忽略本节，仅依赖上述核心 CLI 与客户端流程。
-
-- **标准对接步骤（当宿主提供等价工具时）**：
-  1. 首次调用某桥接工具前先读取宿主提供的工具参数定义。
-  2. 排空前以无自动对账模式核查会话与实时限额（例如 `codex_status(reconcileQuota: false, waitSeconds: 0)` 与 `codex_account(includeIdentity: true, includeRateLimits: true, reconcileQuota: false)`），确认无在途请求或对已核实的同账号扣费会话执行止损中断（如 `codex_interrupt`）。
-  3. 核心脚本完成 `switch --allow-switch` 后，依次调用重连与身份对账接口（如 `codex_reconnect({})`、`codex_account(includeIdentity: true, includeRateLimits: true, reconcileQuota: true)` 与 `codex_status(..., reconcileQuota: true)`；若为过期摘要则先用 `reconcileQuota: false` 核验健康后再开启 `reconcileQuota: true`）。
-  4. 按上表六态分流恢复挂起会话（如 `codex_goal(action: "set", status: "active")` 或通过 `codex_send` 发送简短续跑指令）。
-- **可选故障排查：空闲重连报活跃残留错误**：
-  - 若持久化 `app-server` 桥接在无真实用户 Turn 时重连报错（例如提示仍有活跃请求或残留子代理订阅），应先通过 `drain-check` 与桥接状态查询确认确无真实活跃会话，再优先使用桥接公开支持的取消订阅/释放线程接口（如 `codex_unsubscribe_thread`）释放已跟踪会话并重试重连；若仍无法恢复，向用户汇报并按该桥接自身文档重启桥接服务，**不在通用技能流程中强行终止未知后台进程**。
 
 ## 全池不可用状态与恢复时间
 

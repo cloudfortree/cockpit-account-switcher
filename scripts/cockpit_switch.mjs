@@ -19,6 +19,10 @@ import { fileURLToPath } from "node:url";
 const AUTOMATION_VERSION = 1;
 const REQUEST_TYPE = "request.automation";
 const RESPONSE_TYPE = "response.automation";
+const QUOTA_CONCURRENCY = 6;
+const CANDIDATE_BATCH_SIZE = 2;
+const WS_CLOSE_GRACE_MS = 750;
+const READ_RETRY_DELAYS_MS = [60, 160, 320];
 
 const PLATFORMS = [
   "antigravity",
@@ -96,11 +100,12 @@ function printHelp() {
     "Options:",
     "  --platform <name>            Target platform (default: codex). Run 'platforms --live' for all supported IDs.",
     `  --strategy <mode>            Candidate sort: ${STRATEGIES.join(" | ")} (default: nearest-deadline).`,
-    "  --refresh                    Refresh live provider quotas via Cockpit-Tools before evaluating.",
+    "  --refresh                    Refresh all quotas for status. Switch verifies quotas on demand.",
     "  --to <accountId>             Explicit target Cockpit accountId for 'switch'.",
     "  --from-account-id <id>       Expected exhausted Cockpit accountId.",
     "  --from-workspace-id <id>     Expected exhausted client workspace/account UUID (e.g. rateLimits.accountId).",
     "  --from-email <email>         Expected exhausted account email for external-switch detection.",
+    "  --observed-at <time>         Start of the preceding read (epoch seconds, milliseconds, or ISO 8601).",
     "  --exclude-account <ids>      Comma-separated Cockpit accountIds to exclude from candidate ranking.",
     "  --exclude-thread <ids>       Comma-separated threadIds to exclude in 'drain-check' / 'switch'.",
     "  --exclude-conversation <ids> Comma-separated Antigravity conversationIds to exclude in 'drain-check'.",
@@ -170,6 +175,7 @@ function parseArgs(argv) {
     fromAccountId: "",
     fromWorkspaceId: "",
     fromEmail: "",
+    observedAtMs: null,
     excludeAccounts: new Set(),
     excludeThreads: new Set(),
     excludeConversations: new Set(),
@@ -200,6 +206,7 @@ function parseArgs(argv) {
     "--from-account-id",
     "--from-workspace-id",
     "--from-email",
+    "--observed-at",
     "--exclude-account",
     "--exclude-thread",
     "--exclude-conversation",
@@ -272,6 +279,10 @@ function parseArgs(argv) {
           break;
         case "--from-email":
           opts.fromEmail = val.trim().toLowerCase();
+          break;
+        case "--observed-at":
+          opts.observedAtMs = timestampMs(val);
+          if (opts.observedAtMs === null) failCli("Invalid --observed-at. Use epoch seconds, milliseconds, or an ISO timestamp.");
           break;
         case "--exclude-account":
           for (const v of parseCsvSet(val)) opts.excludeAccounts.add(v);
@@ -693,11 +704,8 @@ function buildCompactSyncHint(payload, isPreview) {
       : "Preview: after --allow-switch, reload client credentials and resume.";
   }
   if (isCodex) {
-    if (restartFailed && isStale) {
-      return "Relaunch desktop (do NOT re-switch). Verify live quota first; if healthy, reload credentials/bridge & resume.";
-    }
     if (restartFailed) {
-      return "Relaunch Codex desktop (do NOT re-switch); reload credentials/bridge and resume authorized work.";
+      return "Relaunch desktop (do NOT re-switch). Verify live identity and quota first. If healthy, reload credentials and resume.";
     }
     if (isStale) {
       return "Verify live Codex quota first (no auto-resume); if healthy, reload credentials/bridge & resume.";
@@ -732,11 +740,13 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
     payload.switched === true || payload.reason === "switched_but_instance_restart_failed",
   );
   const suggestedMax = Math.min(500_000, full.length + 1024);
-  const howToRetrieveFull = alreadySwitched
-    ? "Switch already executed (do NOT re-run switch). Run read-only 'status' or 'instances' to inspect full details."
-    : full.length + 1024 <= 500_000
-      ? `Re-run read-only command with --max-chars ${suggestedMax} or narrow results with --limit 10 --offset 0.`
-      : "Narrow read-only results with --limit 10 --offset 0.";
+  const howToRetrieveFull = payload.switchDetected
+    ? "Inspect the current account with read-only status. Do not re-run switch."
+    : alreadySwitched
+      ? "Switch already executed (do NOT re-run switch). Run read-only 'status' or 'instances' to inspect full details."
+      : full.length + 1024 <= 500_000
+        ? `Re-run read-only command with --max-chars ${suggestedMax} or narrow results with --limit 10 --offset 0.`
+        : "Narrow read-only results with --limit 10 --offset 0.";
 
   const runningArr = Array.isArray(payload.runningSessions)
     ? payload.runningSessions
@@ -759,6 +769,9 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
     switched: payload.switched,
     dryRun: payload.dryRun,
     reason: payload.reason,
+    observedAtIso: payload.observedAtIso,
+    latestSwitchAtIso: payload.latestSwitchAtIso,
+    switchDetected: payload.switchDetected,
     remediation: payload.remediation,
     clearToSwitch: payload.clearToSwitch ?? payload.drainCheck?.clearToSwitch,
     creditBurnWarning: payload.creditBurnWarning,
@@ -839,6 +852,12 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
       dryRun: payload.dryRun,
       switched: payload.switched,
       reason: payload.reason,
+      observedAtIso: payload.observedAtIso,
+      latestSwitchAtIso: payload.latestSwitchAtIso,
+      switchDetected: payload.switchDetected ? {
+        detectedAtIso: payload.switchDetected.detectedAtIso,
+        signals: payload.switchDetected.signals.slice(0, 1),
+      } : undefined,
       creditBurnWarning: payload.creditBurnWarning,
       creditRiskStatus: payload.creditRiskStatus,
       creditConfirmationRequired: payload.creditConfirmationRequired,
@@ -849,7 +868,7 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
       runningSessionCount: runningArr ? runningArr.length : undefined,
       postSwitchSyncHint: compactPostHint,
       onSuccessfulSwitch: compactPreviewHint,
-      howToRetrieveFull: alreadySwitched ? "Do NOT re-run switch; run status." : "Narrow with --limit.",
+      howToRetrieveFull: alreadySwitched || payload.switchDetected ? "Do NOT re-run switch; run status." : "Narrow with --limit.",
     });
     serialized = JSON.stringify(minimal);
     if (serialized.length > limit && typeof minimal.targetId === "string" && minimal.targetId.length > 32) {
@@ -925,7 +944,21 @@ function readServerConfig() {
   };
 }
 
-async function callCockpitAutomation(server, command, timeoutMs = 60_000) {
+class CockpitConnectError extends Error {}
+
+async function callCockpitAutomation(server, command, timeoutMs = 60_000, deferRetry = false) {
+  const retryRead = !deferRetry && (command.operation === "list" || command.operation === "quota");
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await sendAutomationRequest(server, command, timeoutMs);
+    } catch (err) {
+      if (!retryRead || !(err instanceof CockpitConnectError) || attempt >= READ_RETRY_DELAYS_MS.length) throw err;
+      await sleepMs(READ_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
+async function sendAutomationRequest(server, command, timeoutMs) {
   const requestId = crypto.randomUUID();
   const frame = JSON.stringify({
     type: REQUEST_TYPE,
@@ -941,14 +974,26 @@ async function callCockpitAutomation(server, command, timeoutMs = 60_000) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     let finished = false;
+    let sent = false;
 
-    const settle = (fn, val) => {
+    const settle = async (fn, val) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       try {
         ws.close();
       } catch {}
+      // Give single-connection servers time to release the slot before the next request.
+      const waitForClose = command.operation === "list" || command.operation === "quota";
+      if (waitForClose && sent && ws.readyState === WebSocket.CLOSING) {
+        await new Promise((done) => {
+          const grace = setTimeout(done, WS_CLOSE_GRACE_MS);
+          ws.addEventListener("close", () => {
+            clearTimeout(grace);
+            done();
+          }, { once: true });
+        });
+      }
       fn(val);
     };
 
@@ -957,10 +1002,12 @@ async function callCockpitAutomation(server, command, timeoutMs = 60_000) {
     }, timeoutMs);
 
     ws.addEventListener("open", () => {
+      if (finished) return;
       try {
         ws.send(frame);
+        sent = true;
       } catch (err) {
-        settle(reject, err);
+        settle(reject, new CockpitConnectError(err.message));
       }
     });
 
@@ -983,14 +1030,17 @@ async function callCockpitAutomation(server, command, timeoutMs = 60_000) {
       }
     });
 
+    const failConnection = (message) => {
+      settle(reject, new CockpitConnectError(message));
+    };
     ws.addEventListener("error", (ev) => {
       const detail = ev?.error?.message || ev?.message || "connection refused";
-      settle(reject, new Error(`Cannot connect to Cockpit-Tools at ${url}: ${detail}`));
+      failConnection(`Cannot connect to Cockpit-Tools at ${url}: ${detail}`);
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (ev) => {
       if (!finished) {
-        settle(reject, new Error(`Cockpit-Tools WebSocket closed before replying (${url}).`));
+        failConnection(`Cockpit-Tools WebSocket closed before replying (${url}, code ${ev.code}).`);
       }
     });
   });
@@ -1118,6 +1168,128 @@ function readLocalCodexIdentity() {
   } catch {
     return null;
   }
+}
+
+function timestampMs(value) {
+  const raw = String(value ?? "").trim();
+  let ms;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const n = Number(raw);
+    ms = n < 1e11 ? n * 1000 : n;
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/i.test(raw)) {
+    ms = Date.parse(raw);
+  }
+  return Number.isFinite(ms) && ms >= 0 && ms <= 8.64e15 ? Math.trunc(ms) : null;
+}
+
+function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
+  const stem = platform === "antigravity_ide" ? "antigravity" : platform.replace(/-/g, "_");
+  const current = readCockpitCurrentAccountId(cockpitDir, platform);
+  const local = platform === "codex" ? readLocalCodexIdentity() : null;
+  const times = new Map();
+  function record(source, id, value) {
+    const ms = timestampMs(value);
+    if (!ms) return;
+    const key = `${source}:${id}`;
+    times.set(key, Math.max(times.get(key) || 0, ms));
+  }
+  function readDb(name, inspect) {
+    const file = path.join(cockpitDir, name);
+    if (!fs.existsSync(file)) return;
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      inspect(db);
+    } finally {
+      db.close();
+    }
+  }
+  let indexId = null;
+  let indexRevision = null;
+  readDb(`${stem}_accounts.sqlite`, (db) => {
+    const columns = db.prepare("PRAGMA table_info(summaries)").all().map((c) => c.name);
+    if (columns.includes("last_used")) {
+      const id = columns.includes("account_id") ? "account_id" : columns.includes("id") ? "id" : "NULL";
+      for (const row of db.prepare(`SELECT ${id} AS key, last_used FROM summaries`).iterate()) {
+        record("summaries.last_used", row.key ?? "", row.last_used);
+      }
+    }
+    const indexColumns = db.prepare("PRAGMA table_info(account_index_state)").all().map((c) => c.name);
+    if (indexColumns.includes("state")) {
+      const where = indexColumns.includes("singleton") ? "WHERE singleton = 1" : "";
+      const row = db.prepare(`SELECT state FROM account_index_state ${where} LIMIT 1`).get();
+      if (row?.state) {
+        try {
+          const parsed = JSON.parse(row.state);
+          indexId = parsed?.current_id ?? null;
+          if (typeof parsed?.revision === "number" && Number.isFinite(parsed.revision)) {
+            indexRevision = parsed.revision;
+          }
+        } catch {
+          throw new Error("Cannot verify the Cockpit account index.");
+        }
+      }
+    }
+  });
+  let historyCount = 0;
+  let historyMaxSeq = 0;
+  readDb("switch_history.sqlite", (db) => {
+    const columns = db.prepare("PRAGMA table_info(history)").all().map((c) => c.name);
+    if (!columns.includes("timestamp") || !columns.includes("scope")) return;
+    const seqExpr = columns.includes("sequence") ? "COALESCE(MAX(sequence), 0)" : "COALESCE(MAX(rowid), 0)";
+    // Compare seconds and milliseconds on the same scale, including mixed-version history.
+    const row = db.prepare(`
+      SELECT MAX(CASE WHEN CAST(timestamp AS REAL) < 1e11
+        THEN CAST(timestamp AS REAL) * 1000 ELSE CAST(timestamp AS REAL) END) AS latest,
+        COUNT(*) AS cnt,
+        ${seqExpr} AS maxSeq
+      FROM history WHERE lower(scope) IN (?, ?)
+    `).get(platform, stem);
+    if (row.latest > 0 && row.latest <= 8.64e15) times.set("history.timestamp:", row.latest);
+    historyCount = Number(row.cnt) || 0;
+    historyMaxSeq = Number(row.maxSeq) || 0;
+  });
+  if (accounts) {
+    for (const a of accounts) {
+      for (const field of ["last_used", "lastUsed", "switchedAt"]) record(`list.${field}`, a.id, a[field]);
+    }
+  }
+  if (platform === "codex") {
+    const stat = fs.lstatSync(path.join(resolveCodexHome(), "auth.json"), { throwIfNoEntry: false });
+    if (stat?.isFile()) times.set("auth.mtimeMs:", stat.mtimeMs);
+  }
+  const latestMs = Math.max(0, ...times.values());
+  return {
+    current: !current.currentId && indexId ? { currentId: indexId, source: `${stem}_accounts.sqlite` } : current,
+    indexId, indexRevision, historyCount, historyMaxSeq, local, times,
+    listCurrent: accounts?.filter((a) => a.current || a.isCurrent).map((a) => String(a.id)).sort(),
+    latestSwitchAtIso: latestMs ? new Date(latestMs).toISOString() : undefined,
+  };
+}
+
+function switchActivitySignals(activity, baseline, observedAtMs) {
+  const signals = new Set();
+  for (const [key, ms] of activity.times) {
+    // A whole-second timestamp is the start of that second. Equal-second reads are not newer.
+    const previous = baseline?.times.get(key);
+    const comparable = baseline && (baseline.listCurrent || !key.startsWith("list."));
+    if (ms > observedAtMs || (comparable && ms > (previous ?? 0))) signals.add(key.split(":")[0]);
+  }
+  if (baseline) {
+    if (baseline.current.currentId !== activity.current.currentId || baseline.indexId !== activity.indexId) {
+      signals.add("current_id");
+    }
+    if (baseline.indexRevision !== null && activity.indexRevision !== null && baseline.indexRevision !== activity.indexRevision) {
+      signals.add("index.revision");
+    }
+    if (activity.historyCount > baseline.historyCount || activity.historyMaxSeq > baseline.historyMaxSeq) {
+      signals.add("history.sequence");
+    }
+    if (baseline.listCurrent && JSON.stringify(baseline.listCurrent) !== JSON.stringify(activity.listCurrent)) {
+      signals.add("list.current");
+    }
+    if (JSON.stringify(baseline.local) !== JSON.stringify(activity.local)) signals.add("client_identity");
+  }
+  return signals;
 }
 
 function normalizeEpochSec(val) {
@@ -2443,40 +2615,18 @@ function isValidSwitchReceipt(receipt, platform, targetId) {
   return Boolean(positiveEffect || positiveStatus || receipt.applied === true || receipt.switched === true || receipt.ok === true);
 }
 
-async function loadPlatformStatus(server, opts, forceRefresh = false) {
-  const nowSec = Math.floor(Date.now() / 1000);
+async function readAccountSnapshot(server, opts) {
   const rawList = await callCockpitAutomation(
     server,
     { operation: "list", platform: opts.platform },
     opts.timeoutMs,
   );
   const accounts = Array.isArray(rawList) ? rawList : rawList?.accounts ?? [];
-  const cockpitCurrent = readCockpitCurrentAccountId(server.cockpitDir, opts.platform);
+  const activity = readPlatformSwitchActivity(server.cockpitDir, opts.platform, accounts);
+  const cockpitCurrent = activity.current;
+  const localCodex = activity.local;
   const codexSummaries = opts.platform === "codex" ? readCodexSqliteSummaries(server.cockpitDir) : new Map();
-  const localCodex = opts.platform === "codex" ? readLocalCodexIdentity() : null;
-
-  const rows = [];
-  const quotaErrors = [];
-  for (const acct of accounts) {
-    let evalQuota;
-    let quotaError = null;
-    try {
-      const quotaResp = await callCockpitAutomation(
-        server,
-        {
-          operation: "quota",
-          platform: opts.platform,
-          accountId: acct.id,
-          refresh: Boolean(opts.refresh || forceRefresh),
-        },
-        opts.timeoutMs,
-      );
-      evalQuota = evaluatePlatformQuota(opts.platform, quotaResp, nowSec);
-    } catch (err) {
-      quotaError = redactSensitiveText(err?.message || String(err));
-      quotaErrors.push({ accountId: acct.id, error: quotaError });
-      evalQuota = evaluatePlatformQuota(opts.platform, { status: "failed", data: null }, nowSec);
-    }
+  const rows = accounts.map((acct) => {
     const sqlMeta = codexSummaries.get(acct.id) || null;
     const plan = normalizePlan(acct.plan ?? acct.planType ?? sqlMeta?.planType);
     const email = String(acct.email || "").trim().toLowerCase() || null;
@@ -2489,7 +2639,7 @@ async function loadPlatformStatus(server, opts, forceRefresh = false) {
       (typeof acct.workspaceAccountId === "string" && acct.workspaceAccountId.trim()) ||
       (typeof acct.workspace_account_id === "string" && acct.workspace_account_id.trim()) ||
       null;
-    rows.push({
+    return {
       id: acct.id,
       email,
       label,
@@ -2497,10 +2647,8 @@ async function loadPlatformStatus(server, opts, forceRefresh = false) {
       providerUserId: sqlMeta?.providerUserId ?? null,
       ...(workspaceAccountId ? { workspaceAccountId } : {}),
       current: isCockpitCurrent,
-      ...(quotaError ? { quotaError } : {}),
-      ...evalQuota,
-    });
-  }
+    };
+  });
 
   let currentRow = rows.find((r) => r.current) || null;
   if (!currentRow && localCodex) {
@@ -2539,18 +2687,8 @@ async function loadPlatformStatus(server, opts, forceRefresh = false) {
     }
   }
 
-  const excludeSet = new Set(opts.excludeAccounts);
-  if (currentRow?.id) excludeSet.add(currentRow.id);
-  const usableCandidates = rankCandidates(rows, opts.strategy, excludeSet);
-  const anyUsable = rows.some((r) => r.usable);
-
-  const recoveryCandidates = rows
-    .map((r) => r.recoveryResetAt)
-    .filter((t) => typeof t === "number" && t > nowSec);
-  const nextEarliestResetAt = recoveryCandidates.length > 0 ? Math.min(...recoveryCandidates) : null;
-
   return {
-    nowSec,
+    activity,
     platform: opts.platform,
     strategy: opts.strategy,
     cockpitCurrentSource: cockpitCurrent.source,
@@ -2558,29 +2696,189 @@ async function loadPlatformStatus(server, opts, forceRefresh = false) {
     externalClientMismatch,
     localMatchedRow,
     currentAccount: currentRow,
+    rows,
+  };
+}
+
+async function queryQuota(server, opts, accountId, refresh, nowSec, deferConnectError = false) {
+  try {
+    const response = await callCockpitAutomation(
+      server,
+      { operation: "quota", platform: opts.platform, accountId, refresh },
+      opts.timeoutMs,
+      deferConnectError,
+    );
+    return evaluatePlatformQuota(opts.platform, response, nowSec);
+  } catch (err) {
+    if (deferConnectError && err instanceof CockpitConnectError) return null;
+    return {
+      quotaError: redactSensitiveText(err?.message || String(err)),
+      ...evaluatePlatformQuota(opts.platform, { status: "failed", data: null }, nowSec),
+    };
+  }
+}
+
+async function loadPlatformStatus(server, opts) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const snap = await readAccountSnapshot(server, opts);
+  const { rows } = snap;
+  const switching = opts.subcommand === "switch";
+  const metadata = rows.slice();
+  const liveQuotas = new Map();
+  async function loadRow(index, refresh, deferRetry) {
+    const acct = metadata[index];
+    const at = switching && refresh ? Math.floor(Date.now() / 1000) : nowSec;
+    const quota = await queryQuota(server, opts, acct.id, refresh, at, deferRetry);
+    if (!quota) return null;
+    if (refresh) liveQuotas.set(acct.id, quota);
+    return { ...acct, ...quota };
+  }
+
+  let concurrency = QUOTA_CONCURRENCY;
+  async function loadBatch(indices, refresh) {
+    const workers = Math.min(concurrency, indices.length);
+    let next = 0;
+    let needsSerialPass = false;
+    async function worker() {
+      while (!needsSerialPass && next < indices.length) {
+        const index = indices[next++];
+        rows[index] = await loadRow(index, refresh, workers > 1);
+        if (rows[index] === null) needsSerialPass = true;
+      }
+    }
+    await Promise.all(Array.from({ length: workers }, worker));
+
+    // Retry only interrupted reads after all other requests have finished.
+    if (needsSerialPass) {
+      concurrency = 1;
+      await sleepMs(READ_RETRY_DELAYS_MS[0]);
+      for (let i = 0; i < indices.length; i++) {
+        const index = indices[i];
+        if (i >= next || rows[index] === null) rows[index] = await loadRow(index, refresh);
+      }
+    }
+  }
+
+  const allIndices = [...rows.keys()];
+  await loadBatch(allIndices, !switching && Boolean(opts.refresh));
+
+  snap.nowSec = nowSec;
+  snap.currentAccount = rows[metadata.indexOf(snap.currentAccount)] ?? null;
+  snap.localMatchedRow = rows[metadata.indexOf(snap.localMatchedRow)] ?? null;
+  if (switching) return prepareSwitchQuotas({ ...snap, liveQuotas }, opts, loadBatch);
+
+  const excludeSet = new Set(opts.excludeAccounts);
+  if (snap.currentAccount?.id) excludeSet.add(snap.currentAccount.id);
+  return {
+    ...snap,
     totalAccounts: rows.length,
-    anyUsable,
+    anyUsable: rows.some((r) => r.usable),
+    usableCandidates: rankCandidates(rows, opts.strategy, excludeSet),
+    ...summarizeQuotas(rows, nowSec),
+  };
+}
+
+function resolveSourceRow(opts, rows) {
+  if (opts.fromAccountId) {
+    return rows.find((row) => String(row.id).toLowerCase() === opts.fromAccountId.toLowerCase()) ?? null;
+  }
+  if (opts.fromWorkspaceId) {
+    const matches = rows.filter((row) => row.workspaceAccountId?.toLowerCase() === opts.fromWorkspaceId.toLowerCase());
+    if (matches.length) return matches.length === 1 ? matches[0] : null;
+  }
+  if (opts.fromEmail) {
+    const matches = rows.filter((row) => row.email?.toLowerCase() === opts.fromEmail.toLowerCase());
+    if (matches.length === 1) return matches[0];
+  }
+  return null;
+}
+
+async function prepareSwitchQuotas(snap, opts, loadBatch) {
+  const { rows, currentAccount, localMatchedRow } = snap;
+  // Each live result replaces its entire cached row, including any old error or stale flags.
+  const pending = new Map(rows.map((row, index) => [row, index]));
+  const currentIndex = pending.get(currentAccount);
+  const localIndex = pending.get(localMatchedRow);
+  async function refresh(batch) {
+    await loadBatch(batch.map((row) => pending.get(row)), true);
+    for (const row of batch) pending.delete(row);
+  }
+
+  const source = resolveSourceRow(opts, rows);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const required = rows.filter((row) => {
+    if (row === currentAccount || row === localMatchedRow || row === source) return true;
+    if (opts.to) return row.id === opts.to;
+    if (row.quotaStatus !== "available" || row.summaryStale) return true;
+    if (!row.includedQuotaExhausted) return !row.usable && !row.creditOnly;
+    return !row.recoveryResetAt || row.recoveryResetAtIncomplete || row.recoveryResetAt <= nowSec;
+  });
+  await refresh(required);
+
+  // Gate 3 supplies the actual exclusions after resolving external switches and client exhaustion.
+  async function selectCandidate(excluded) {
+    while (true) {
+      const now = Math.floor(Date.now() / 1000);
+      const due = [...pending.keys()].filter((row) => row.includedQuotaExhausted && row.recoveryResetAt <= now);
+      if (due.length) {
+        await refresh(due);
+        continue;
+      }
+      const ranked = rankCandidates(rows, opts.strategy, excluded);
+      if (!ranked.length) {
+        if (!pending.size) return null;
+        // A cached zero can also be wrong. Check the remaining eligible rows in small batches,
+        // then any filtered rows to distinguish exhaustion from a restrictive filter.
+        const remaining = [...pending.keys()];
+        const eligible = remaining.filter((row) => !excluded.has(row.id));
+        await refresh(eligible.length ? eligible.slice(0, CANDIDATE_BATCH_SIZE) : remaining);
+        continue;
+      }
+      if (!pending.has(ranked[0])) return ranked[0];
+      const batch = [];
+      for (const row of ranked) {
+        if (!pending.has(row) || batch.length === CANDIDATE_BATCH_SIZE) break;
+        batch.push(row);
+      }
+      await refresh(batch);
+    }
+  }
+
+  return {
+    ...snap,
+    currentAccount: rows[currentIndex] ?? null,
+    localMatchedRow: rows[localIndex] ?? null,
+    selectCandidate,
+  };
+}
+
+function summarizeQuotas(rows, nowSec) {
+  const quotaErrors = rows
+    .filter((row) => row.quotaError)
+    .map((row) => ({ accountId: row.id, error: row.quotaError }));
+  const recoveryCandidates = rows
+    .map((r) => r.recoveryResetAt)
+    .filter((t) => typeof t === "number" && t > nowSec);
+  const nextEarliestResetAt = recoveryCandidates.length > 0 ? Math.min(...recoveryCandidates) : null;
+
+  return {
     nextEarliestResetAt,
     secondsUntilEarliestReset: nextEarliestResetAt ? nextEarliestResetAt - nowSec : null,
-    usableCandidates,
     ...(quotaErrors.length > 0 ? { quotaErrors } : {}),
-    rows,
   };
 }
 
 function detectExternalSwitch(opts, statusSnap) {
   const cur = statusSnap.currentAccount;
   const local = statusSnap.localClientIdentity;
-  const fromRow = opts.fromAccountId
-    ? statusSnap.rows.find((r) => String(r.id).toLowerCase() === opts.fromAccountId.trim().toLowerCase()) || null
-    : null;
-  const expectedFrom = opts.fromAccountId ? opts.fromAccountId.trim().toLowerCase() : "";
+  const fromRow = resolveSourceRow(opts, statusSnap.rows);
+  const expectedFrom = String(opts.fromAccountId || fromRow?.id || "").trim().toLowerCase();
   const isCockpitStyleFrom = Boolean(
     expectedFrom && (fromRow || PLATFORMS.some((p) => expectedFrom.startsWith(`${p.replace(/-/g, "_")}_`))),
   );
   const cockpitMovedToDistinctRow = Boolean(cur && fromRow && cur.id !== fromRow.id);
   const cockpitIdDiffersFromExpected = Boolean(
-    cur && expectedFrom && (fromRow ? cur.id !== fromRow.id : isCockpitStyleFrom && cur.id.toLowerCase() !== expectedFrom),
+    cur && expectedFrom && (fromRow ? cur.id !== fromRow.id : isCockpitStyleFrom && String(cur.id).toLowerCase() !== expectedFrom),
   );
   const workspaceStillMatchesFrom = Boolean(
     opts.fromWorkspaceId &&
@@ -2600,23 +2898,20 @@ function detectExternalSwitch(opts, statusSnap) {
       `Local client workspace '${local.workspaceAccountId}' still matches --from-workspace-id '${opts.fromWorkspaceId}' while Cockpit current_id points to '${cur.id}'.`,
     );
   }
-  if (opts.fromWorkspaceId && local?.workspaceAccountId) {
-    if (local.workspaceAccountId.toLowerCase() !== opts.fromWorkspaceId.toLowerCase()) {
-      workspaceChanged = true;
-      reasons.push(
-        `Local client workspace '${local.workspaceAccountId}' no longer matches --from-workspace-id '${opts.fromWorkspaceId}'.`,
-      );
-    }
+  const activeWorkspace = local?.workspaceAccountId || cur?.workspaceAccountId;
+  if (opts.fromWorkspaceId && activeWorkspace && activeWorkspace.toLowerCase() !== opts.fromWorkspaceId.toLowerCase()) {
+    workspaceChanged = true;
+    reasons.push("Active workspace differs from the observed workspace.");
   }
-  if (opts.fromAccountId) {
+  if (expectedFrom) {
     if (isCockpitStyleFrom) {
-      if (cur && cur.id.toLowerCase() !== expectedFrom) {
-        reasons.push(`Cockpit current account '${cur.id}' no longer matches --from-account-id '${opts.fromAccountId}'.`);
+      if (cur && String(cur.id).toLowerCase() !== expectedFrom) {
+        reasons.push("Cockpit current account differs from the observed source.");
       }
     } else {
       const matchesWorkspaceId = local?.workspaceAccountId?.toLowerCase() === expectedFrom;
       const matchesUserId = (local?.userId || cur?.providerUserId || "").toLowerCase() === expectedFrom;
-      const matchesCockpitId = cur?.id?.toLowerCase() === expectedFrom;
+      const matchesCockpitId = String(cur?.id ?? "").toLowerCase() === expectedFrom;
       if ((cur || local) && !matchesWorkspaceId && !matchesUserId && !matchesCockpitId) {
         if (local?.workspaceAccountId && !matchesWorkspaceId) workspaceChanged = true;
         reasons.push(`Active account/workspace no longer matches --from-account-id '${opts.fromAccountId}'.`);
@@ -2667,53 +2962,150 @@ function detectExternalSwitch(opts, statusSnap) {
   };
 }
 
-function verifyLocalIdentityStableBeforeAction(opts, snap, preSwitchDesktopOut) {
-  if (opts.platform !== "codex") return true;
-  const prevLocal = snap.localClientIdentity;
-  const latestLocal = readLocalCodexIdentity();
-  let mismatch = false;
-  let detail = "";
-  if (prevLocal) {
-    if (!latestLocal) {
-      mismatch = true;
-      detail = "Local Codex auth.json became unavailable or unreadable during quota refresh.";
-    } else {
-      const checks = [
-        ["email", prevLocal.email, latestLocal.email],
-        ["workspaceAccountId", prevLocal.workspaceAccountId, latestLocal.workspaceAccountId],
-        ["userId", prevLocal.userId, latestLocal.userId],
-        ["planType", normalizePlan(prevLocal.planType), normalizePlan(latestLocal.planType)],
-      ];
-      for (const [field, before, after] of checks) {
-        if (before && (!after || after !== before)) {
-          mismatch = true;
-          detail = `Local Codex auth.json field '${field}' changed or disappeared during quota refresh.`;
-          break;
-        }
-      }
-    }
-  } else if (latestLocal) {
-    mismatch = true;
-    detail = "Local Codex auth.json appeared during quota refresh after being absent initially.";
+function resolveActiveRow(snap, ext) {
+  if (ext.reverseWorkspaceConflict) return null;
+  if (ext.positiveWorkspaceMatchRow) return ext.positiveWorkspaceMatchRow;
+  if (ext.clientDiffersFromCockpit) {
+    const row = snap.localMatchedRow;
+    if (row?.workspaceAccountId && snap.localClientIdentity?.workspaceAccountId &&
+        row.workspaceAccountId.toLowerCase() !== snap.localClientIdentity.workspaceAccountId.toLowerCase()) return null;
+    return row;
   }
-  if (!mismatch) return true;
-  writeBoundedJson(
-    {
-      ok: false,
-      switched: false,
-      ...(opts.dryRun ? { dryRun: true } : {}),
-      platform: opts.platform,
-      reason: "external_identity_mismatch",
-      detail,
-      remediation:
-        "Local Codex auth.json changed, disappeared, or lost key identity fields during quota refresh; run read-only verification before resuming or switching.",
-      localClientIdentity: latestLocal,
-      ...(preSwitchDesktopOut ? { desktopInstances: preSwitchDesktopOut } : {}),
-    },
-    opts.maxChars,
-    1,
+  if (ext.workspaceChanged && snap.localClientIdentity?.workspaceAccountId) {
+    // Only one same-identity workspace besides the source can be inferred without an explicit UUID mapping.
+    return ext.cockpitMovedToDistinctRow && ext.sameIdentityNonFromCount === 1 ? snap.currentAccount : null;
+  }
+  if (ext.sameIdentityAllCount > 1 && !ext.workspaceStillMatchesFrom) return null;
+  if (snap.rows.filter((row) => row.current).length > 1) return null;
+  return snap.currentAccount;
+}
+
+async function observeSwitch(server, opts, start, snap, desktopInstances, contended = false) {
+  const latest = await readAccountSnapshot(server, opts);
+  const postSnapSignals = switchActivitySignals(latest.activity, snap.activity, Infinity);
+  const signals = switchActivitySignals(start, null, opts.observedAtMs);
+  for (const signal of switchActivitySignals(snap.activity, start, opts.observedAtMs)) signals.add(signal);
+  for (const signal of postSnapSignals) signals.add(signal);
+  if (contended) signals.add("platform_lock");
+  const ext = detectExternalSwitch(opts, latest);
+  if (ext.switchedExternally || detectExternalSwitch(opts, snap).switchedExternally) signals.add("source_identity");
+  const active = resolveActiveRow(latest, ext);
+  const lostIdentity = [start.local, snap.localClientIdentity].some((prior) =>
+    prior && (!latest.localClientIdentity || ["workspaceAccountId", "userId", "email", "planType"].some(
+      (key) => prior[key] && !latest.localClientIdentity[key],
+    )),
   );
-  return false;
+  const ambiguous = lostIdentity || (!active && (ext.sameIdentityAllCount > 1 || latest.rows.some((r) => r.current)));
+  if (ambiguous) signals.add("identity_unverified");
+  if (!signals.size) return null;
+
+  // Keep the live evidence separate from --current-exhausted, which describes the old observation.
+  // Always re-query live quota when post-snapshot change or lock contention occurred so pre-change readings are never reused.
+  const row = active ?? latest.localMatchedRow ?? latest.currentAccount;
+  const mustRequery = postSnapSignals.size > 0 || contended;
+  let currentAccount = null;
+  if (row) {
+    const quota = (!mustRequery && snap.liveQuotas.get(row.id)) ||
+      await queryQuota(server, opts, row.id, true, Math.floor(Date.now() / 1000));
+    currentAccount = { ...row, ...quota };
+  }
+  const verified = !ambiguous && Boolean(active);
+  const switchConfirmed = [...signals].some((s) => s !== "platform_lock" && s !== "identity_unverified");
+  const ok = verified && switchConfirmed && currentAccount.usable === true;
+  const reason = !verified ? "external_identity_mismatch" : ok ? "already_switched_externally" : "external_switch_detected";
+  const hint = ok ? buildPostSwitchSyncHint(opts.platform, null, { stale: Boolean(currentAccount.summaryStale) }) : null;
+  const result = {
+    ok, switched: false, platform: opts.platform, reason,
+    ...(opts.dryRun ? { dryRun: true } : {}),
+    switchDetected: {
+      observedAtIso: new Date(opts.observedAtMs).toISOString(),
+      detectedAtIso: new Date().toISOString(),
+      latestSwitchAtIso: latest.activity.latestSwitchAtIso,
+      signals: [...signals],
+    },
+    currentAccount,
+    localClientIdentity: latest.localClientIdentity,
+    desktopInstances,
+    ...(currentAccount?.summaryStale ? { staleQuotaNote: "Verify live periodic quota without auto-resume." } : {}),
+    ...(currentAccount?.extraCredits?.autoFallbackRisk ? { creditGuardNote: "Automatic Credit fallback is enabled. Do not spend Credits." } : {}),
+    ...(ok
+      ? opts.dryRun ? { onSuccessfulSwitch: `External switch already active. ${hint}` } : { postSwitchSyncHint: hint }
+      : { remediation: verified
+          ? (!switchConfirmed
+              ? "Switch lock contention occurred without a confirmed healthy external switch. Observe the live limits and pause before retrying."
+              : "The account changed and usable included quota was not confirmed. Observe the live limits and pause for a decision. Do not switch again or use Credits.")
+          : "The active identity is ambiguous. Verify the client and workspace read-only. Do not overwrite credentials or resume automatically." }),
+  };
+  return result;
+}
+
+async function acquireSwitchLock(server, opts) {
+  const file = path.join(server.cockpitDir, `.cockpit_switch_${opts.platform}.lock`);
+  const deadline = Date.now() + Math.min(opts.timeoutMs, 30_000);
+  const token = crypto.randomUUID();
+  const lockErr = (action, err) =>
+    new Error(`Failed to ${action} platform switch lock (${err?.code || "ERR"}).`);
+  let contended = false;
+  while (true) {
+    let fd;
+    try {
+      fd = fs.openSync(file, "wx", 0o600);
+    } catch (err) {
+      if (err.code !== "EEXIST") throw lockErr("acquire", err);
+      let stat;
+      try {
+        stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      } catch (statErr) {
+        throw lockErr("inspect", statErr);
+      }
+      if (!stat) continue;
+      if (!stat.isFile()) throw new Error("Invalid platform switch lock.");
+      let owner;
+      try {
+        owner = readJsonFileSafely(file, "platform switch lock");
+      } catch (readErr) {
+        if (readErr.code === "ENOENT") continue;
+        if (!(readErr instanceof SyntaxError)) throw lockErr("read", readErr);
+      }
+      // An empty lock may still be in the short interval between open and write.
+      const dead = Number.isInteger(owner?.pid) && !isPidAlive(owner.pid);
+      const expired = Date.now() - (owner?.createdAtMs ?? stat.mtimeMs) > 15 * 60_000;
+      if (dead || expired) {
+        let check;
+        try {
+          check = fs.lstatSync(file, { throwIfNoEntry: false });
+        } catch (checkErr) {
+          throw lockErr("inspect", checkErr);
+        }
+        if (check && check.ino === stat.ino && check.mtimeMs === stat.mtimeMs) {
+          try { fs.unlinkSync(file); } catch (unlinkErr) { if (unlinkErr.code !== "ENOENT") throw lockErr("clean stale", unlinkErr); }
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error("Timed out waiting for the platform switch lock. Check the active account read-only.");
+      contended = true;
+      await sleepMs(50);
+      continue;
+    }
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), token }));
+    } catch (err) {
+      try { fs.closeSync(fd); } catch {}
+      try { fs.unlinkSync(file); } catch {}
+      throw lockErr("write", err);
+    }
+    fs.closeSync(fd);
+    return {
+      contended,
+      release() {
+        try {
+          if (readJsonFileSafely(file, "platform switch lock").token === token) fs.unlinkSync(file);
+        } catch {
+          // Best-effort release: never mask a confirmed switch receipt after credentials are written.
+        }
+      },
+    };
+  }
 }
 
 const PLATFORM_DESKTOP_SPECS = {
@@ -4287,10 +4679,13 @@ function buildPostSwitchSyncHint(platform, instanceRestart = null, { stale = fal
       : "";
 
   if (platform === "codex") {
+    if (instanceRestart?.attempted && !instanceRestart.restarted) {
+      return "Relaunch the desktop without switching again. Verify identity and live periodic quota read-only before resuming authorized work.";
+    }
     if (stale) {
       return `${desktopNote}Quota summary is stale; first verify live client identity & periodic quota without triggering auto-resume. Once healthy included quota is confirmed, reload persistent Codex daemon/client credentials (or reconnect and reconcile quota via an optional MCP bridge if configured) and resume authorized unfinished work.`;
     }
-    return `${desktopNote}Reload persistent Codex client/daemon credentials (or if using an optional MCP app-server bridge, reconnect and reconcile quota), verify active identity & periodic quota, and resume authorized unfinished work.`;
+    return `${desktopNote}Reload Codex credentials. If using a persistent bridge, reconnect, then query identity and periodic limits together with quota reconciliation enabled. Resume authorized unfinished work if still paused.`;
   }
   if (platform === "antigravity" || platform === "antigravity_ide") {
     if (stale) {
@@ -4316,7 +4711,10 @@ async function ensureValidLivePlatformIfNeeded(server, opts) {
 }
 
 async function main() {
+  const startedAtMs = Date.now();
   const opts = parseArgs(process.argv.slice(2));
+  opts.observedAtMs ??= startedAtMs;
+  const observedAtIso = new Date(startedAtMs).toISOString();
   GLOBAL_PUBLIC_SAFE = Boolean(opts.publicSafe);
   if (opts.help) {
     printHelp();
@@ -4353,15 +4751,18 @@ async function main() {
       await ensureValidLivePlatformIfNeeded(server, opts);
     }
     const drain = await checkActiveSessions(opts);
-    writeBoundedJson({ ok: drain.clearToSwitch, ...drain }, opts.maxChars, drain.clearToSwitch ? 0 : 3);
+    const dir = process.env.COCKPIT_SERVER_JSON ? path.dirname(path.resolve(process.env.COCKPIT_SERVER_JSON)) : resolveCockpitDir();
+    const { latestSwitchAtIso } = readPlatformSwitchActivity(dir, opts.platform);
+    writeBoundedJson({ ok: drain.clearToSwitch, observedAtIso, latestSwitchAtIso, ...drain }, opts.maxChars, drain.clearToSwitch ? 0 : 3);
     return;
   }
 
   const server = readServerConfig();
+  const startActivity = opts.subcommand === "switch" ? readPlatformSwitchActivity(server.cockpitDir, opts.platform) : null;
   await ensureValidLivePlatformIfNeeded(server, opts);
 
   if (opts.subcommand === "status") {
-    const snap = await loadPlatformStatus(server, opts, false);
+    const snap = await loadPlatformStatus(server, opts);
     const desktopInstances = sanitizeDesktopForOutput(
       snapshotPlatformDesktopInstances(server.cockpitDir, opts, {
         includeStorePackages: false,
@@ -4371,6 +4772,8 @@ async function main() {
     writeBoundedJson(
       {
         ok: true,
+        observedAtIso,
+        latestSwitchAtIso: snap.activity.latestSwitchAtIso,
         nowSec: snap.nowSec,
         platform: snap.platform,
         strategy: snap.strategy,
@@ -4453,83 +4856,27 @@ async function main() {
     );
 
     // Gate 2: Live Quota & External-Switch Verification
-    const snap = await loadPlatformStatus(server, opts, true);
+    const snap = await loadPlatformStatus(server, opts);
     const ext = detectExternalSwitch(opts, snap);
-    let externalSwitchLandedOnUnusable = false;
-    let rawCurrent = snap.currentAccount;
-
-    // Hoist positive workspace matching and multi-workspace ambiguity verification BEFORE switchedExternally branching
-    if (ext.positiveWorkspaceMatchRow && !ext.reverseWorkspaceConflict) {
-      rawCurrent = ext.positiveWorkspaceMatchRow;
-    } else if (ext.switchedExternally) {
-      if (ext.reverseWorkspaceConflict) {
-        rawCurrent = ext.fromRowId ? snap.rows.find((r) => r.id === ext.fromRowId) || null : null;
-      } else if (ext.workspaceChanged) {
-        if (ext.clientDiffersFromCockpit) {
-          rawCurrent = snap.localMatchedRow;
-        } else if (ext.cockpitMovedToDistinctRow && ext.sameIdentityNonFromCount === 1) {
-          // Pigeonhole proof: only 1 remaining same-identity workspace besides the exited fromRow
-          rawCurrent = snap.currentAccount;
-        } else {
-          // 3+ same-identity workspaces without positive workspace UUID mapping, or Cockpit index unchanged
-          rawCurrent = null;
-        }
-      } else if (ext.clientDiffersFromCockpit) {
-        rawCurrent = snap.localMatchedRow;
-      } else if (snap.localClientIdentity && ext.sameIdentityAllCount > 1) {
-        // Multiple Cockpit rows share identical email/plan/userId without positive workspace UUID mapping or --from-workspace-id proof
-        rawCurrent = null;
-      } else {
-        rawCurrent = snap.currentAccount;
-      }
-    } else if (
-      snap.localClientIdentity &&
-      ext.sameIdentityAllCount > 1 &&
-      !(ext.workspaceStillMatchesFrom && !ext.cockpitIdDiffersFromExpected)
-    ) {
-      // Cockpit index did not move, yet multiple same-identity workspaces exist with neither positive UUID mapping nor matching --from-workspace-id proof
-      rawCurrent = null;
+    const rawCurrent = resolveActiveRow(snap, ext);
+    async function checkActivity(contended = false) {
+      const result = await observeSwitch(server, opts, startActivity, snap, preSwitchDesktopOut, contended);
+      if (!result) return false;
+      writeBoundedJson(result, opts.maxChars, result.ok ? 0 : 1);
+      return true;
+    }
+    const changed = ext.switchedExternally || switchActivitySignals(startActivity, null, opts.observedAtMs).size > 0 ||
+      switchActivitySignals(snap.activity, startActivity, opts.observedAtMs).size > 0;
+    if (changed || (!rawCurrent && (snap.currentAccount || ext.sameIdentityAllCount > 1))) {
+      if (await checkActivity()) return;
     }
 
-    if ((ext.switchedExternally || (snap.localClientIdentity && ext.sameIdentityAllCount > 1)) && !rawCurrent) {
-      writeBoundedJson(
-        {
-          ok: false,
-          switched: false,
-          ...(opts.dryRun ? { dryRun: true } : {}),
-          platform: opts.platform,
-          reason: "external_identity_mismatch",
-          detail:
-            ext.detail ||
-            "Multiple Cockpit accounts share the same email/plan/userId and local workspace identity could not be uniquely mapped without --from-workspace-id or positive workspaceAccountId.",
-          remediation:
-            "Active client identity or workspace could not be uniquely matched to a verified account row. Perform read-only client identity & quota verification (and pass --from-workspace-id) before resuming or switching.",
-          currentAccount: snap.currentAccount,
-          localClientIdentity: snap.localClientIdentity,
-          desktopInstances: preSwitchDesktopOut,
-        },
-        opts.maxChars,
-        1,
-      );
-      return;
-    }
-
-    // Build effectiveExhaustedIds & effectiveRows BEFORE any already_switched_externally decision
     const effectiveExhaustedIds = new Set();
     if (opts.currentExhausted) {
-      if (ext.fromRowId) {
-        effectiveExhaustedIds.add(ext.fromRowId);
-      }
-      const clientStillOnFromAccount = Boolean(
-        !ext.switchedExternally ||
-          (ext.fromRowId && rawCurrent?.id === ext.fromRowId) ||
-          (!ext.fromRowId && opts.fromEmail && rawCurrent?.email === opts.fromEmail && !ext.workspaceChanged),
-      );
-      if (clientStillOnFromAccount && rawCurrent?.id) {
-        effectiveExhaustedIds.add(rawCurrent.id);
-      }
+      if (ext.fromRowId) effectiveExhaustedIds.add(ext.fromRowId);
+      if (rawCurrent?.id) effectiveExhaustedIds.add(rawCurrent.id);
     }
-    const effectiveRows = snap.rows.map((r) => {
+    function effectiveRow(r) {
       if (!effectiveExhaustedIds.has(r.id)) return r;
       const updatedExtra = {
         ...r.extraCredits,
@@ -4542,74 +4889,11 @@ async function main() {
         creditProtectionTriggered: Boolean(updatedExtra.actionable),
         extraCredits: updatedExtra,
       };
-    });
-    const effectiveCurrentRow = rawCurrent
-      ? effectiveRows.find((r) => r.id === rawCurrent.id) || rawCurrent
-      : null;
-
-    if (ext.switchedExternally && effectiveCurrentRow) {
-      const stillOnOriginalFrom = Boolean(ext.fromRowId && effectiveCurrentRow.id === ext.fromRowId);
-      if (stillOnOriginalFrom && ext.clientDiffersFromCockpit && !opts.currentExhausted) {
-        writeBoundedJson(
-          {
-            ok: false,
-            switched: false,
-            ...(opts.dryRun ? { dryRun: true } : {}),
-            platform: opts.platform,
-            reason: "external_identity_mismatch",
-            detail: `${ext.detail} Local client is still on original account '${effectiveCurrentRow.id}' while Cockpit index points to '${snap.currentAccount?.id || "unknown"}'.`,
-            remediation:
-              "Local client identity disagrees with Cockpit current_id while staying on the original account. Perform read-only verification before resuming or switching.",
-            currentAccount: effectiveCurrentRow,
-            localClientIdentity: snap.localClientIdentity,
-            desktopInstances: preSwitchDesktopOut,
-          },
-          opts.maxChars,
-          1,
-        );
-        return;
-      }
-
-      if (!opts.to && effectiveCurrentRow.usable && !stillOnOriginalFrom) {
-        if (!verifyLocalIdentityStableBeforeAction(opts, snap, preSwitchDesktopOut)) return;
-        const extCreditGuardNote = effectiveCurrentRow.extraCredits?.autoFallbackRisk
-          ? "Active account has auto-fallback Credits armed; monitor included periodic windows proactively and switch immediately once any included window hits 0%."
-          : undefined;
-        const extStaleQuotaNote = effectiveCurrentRow.summaryStale
-          ? "Active account quota summary is marked stale even after refresh; verify live client quota without triggering auto-resume before resuming."
-          : undefined;
-        const extSyncHint = buildPostSwitchSyncHint(opts.platform, null, {
-          stale: Boolean(effectiveCurrentRow.summaryStale),
-        });
-        writeBoundedJson(
-          {
-            ok: true,
-            switched: false,
-            ...(opts.dryRun ? { dryRun: true } : {}),
-            platform: opts.platform,
-            reason: "already_switched_externally",
-            detail: `${ext.detail} Verified new active account '${effectiveCurrentRow.id}' has usable included periodic quota.`,
-            currentAccount: effectiveCurrentRow,
-            ...(extCreditGuardNote ? { creditGuardNote: extCreditGuardNote } : {}),
-            ...(extStaleQuotaNote ? { staleQuotaNote: extStaleQuotaNote } : {}),
-            localClientIdentity: snap.localClientIdentity,
-            desktopInstances: preSwitchDesktopOut,
-            ...(opts.dryRun
-              ? { onSuccessfulSwitch: `External switch already active; sync client via: ${extSyncHint}` }
-              : { postSwitchSyncHint: extSyncHint }),
-          },
-          opts.maxChars,
-          0,
-        );
-        return;
-      }
-      if (!effectiveCurrentRow.usable && !stillOnOriginalFrom) {
-        externalSwitchLandedOnUnusable = true;
-      }
     }
+    const effectiveCurrentRow = rawCurrent ? effectiveRow(rawCurrent) : null;
 
     if (!opts.to && !opts.forceCurrent && !opts.currentExhausted && effectiveCurrentRow?.usable) {
-      if (!verifyLocalIdentityStableBeforeAction(opts, snap, preSwitchDesktopOut)) return;
+      if (await checkActivity()) return;
       const creditGuardNote = effectiveCurrentRow.extraCredits?.autoFallbackRisk
         ? "Current account has auto-fallback Credits armed; monitor included periodic windows proactively and switch (with --current-exhausted if client telemetry hits 0% before Cockpit cache refreshes) rather than waiting for a rate-limit error."
         : undefined;
@@ -4637,15 +4921,12 @@ async function main() {
     }
 
     // Gate 3: Target Candidate Resolution
-    const candidateExcludeSet = new Set(opts.excludeAccounts);
-    if (effectiveCurrentRow?.id) candidateExcludeSet.add(effectiveCurrentRow.id);
-    for (const eid of effectiveExhaustedIds) candidateExcludeSet.add(eid);
-    const effectiveCandidates = rankCandidates(effectiveRows, opts.strategy, candidateExcludeSet);
-
     let target = null;
     if (opts.to) {
+      const effectiveRows = snap.rows.map(effectiveRow);
       target = effectiveRows.find((r) => r.id === opts.to) || null;
       if (!target) {
+        if (await checkActivity()) return;
         failCli(
           `Target --to '${opts.to}' not found on platform '${opts.platform}'.`,
           `Run 'node "${scriptInvocationPath()}" status --platform ${opts.platform}' to inspect valid account IDs.`,
@@ -4653,8 +4934,10 @@ async function main() {
       }
       const targetQuotaBroken =
         target.quotaStatus === "failed" || target.quotaStatus === "unavailable" || target.quotaStatus === "unknown";
+      const exhaustedSource = effectiveExhaustedIds.has(target.id);
       const targetUnverifiedOrEmpty =
-        targetQuotaBroken || (!target.usable && !target.extraCredits?.actionable);
+        exhaustedSource || targetQuotaBroken || (!target.usable && !target.extraCredits?.actionable);
+      if ((targetUnverifiedOrEmpty || (!target.usable && !opts.forceCurrent)) && (await checkActivity())) return;
       if (targetUnverifiedOrEmpty) {
         writeBoundedJson(
           {
@@ -4662,11 +4945,13 @@ async function main() {
             switched: false,
             platform: opts.platform,
             reason: "explicit_target_unusable",
-            remediation: targetQuotaBroken
+            remediation: exhaustedSource
+              ? "The explicit target is the exhausted source account. Select another verified plan account."
+              : targetQuotaBroken
               ? "Explicit target account quota status is failed/unavailable/unknown; resolve account health before switching."
               : "Explicit target account has neither usable included periodic quota nor actionable Credits; pick another healthy account or wait for its reset window.",
             targetAccount: target,
-            nextEarliestResetAt: snap.nextEarliestResetAt,
+            nextEarliestResetAt: summarizeQuotas(effectiveRows, snap.nowSec).nextEarliestResetAt,
           },
           opts.maxChars,
           2,
@@ -4685,7 +4970,7 @@ async function main() {
             remediation:
               "Target account has no usable included periodic quota (only Credits/overage/reset cards remain). Obtain explicit user confirmation before consuming Credits or redeeming reset cards.",
             targetAccount: target,
-            nextEarliestResetAt: snap.nextEarliestResetAt,
+            nextEarliestResetAt: summarizeQuotas(effectiveRows, snap.nowSec).nextEarliestResetAt,
           },
           opts.maxChars,
           2,
@@ -4693,8 +4978,12 @@ async function main() {
         return;
       }
     } else {
-      target = effectiveCandidates[0] ?? null;
+      const candidateExcludeSet = new Set([...opts.excludeAccounts, ...effectiveExhaustedIds]);
+      if (effectiveCurrentRow?.id) candidateExcludeSet.add(effectiveCurrentRow.id);
+      target = await snap.selectCandidate(candidateExcludeSet);
       if (!target) {
+        if (await checkActivity()) return;
+        const effectiveRows = snap.rows.map(effectiveRow);
         const anyHealthyInPool = effectiveRows.some((r) => r.usable);
         const anyQuotaUnverified = effectiveRows.some(
           (r) =>
@@ -4749,10 +5038,8 @@ async function main() {
             reason,
             creditConfirmationRequired,
             remediation,
-            ...(snap.quotaErrors ? { quotaErrors: snap.quotaErrors } : {}),
-            nextEarliestResetAt: snap.nextEarliestResetAt,
+            ...summarizeQuotas(effectiveRows, snap.nowSec),
             ...(nextEarliestResetAtIncomplete ? { nextEarliestResetAtIncomplete: true } : {}),
-            secondsUntilEarliestReset: snap.secondsUntilEarliestReset,
             ...(accountsWithCreditsOnly.length > 0 ? { accountsWithCreditsOnly } : {}),
             accounts: effectiveRows,
           },
@@ -4771,6 +5058,7 @@ async function main() {
       : undefined;
 
     if (opts.dryRun) {
+      if (await checkActivity()) return;
       writeBoundedJson(
         {
           ok: true,
@@ -4778,7 +5066,6 @@ async function main() {
           switched: false,
           platform: opts.platform,
           strategy: opts.to ? "explicit_target" : opts.strategy,
-          ...(externalSwitchLandedOnUnusable ? { externalSwitchLandedOnUnusable: true } : {}),
           drainCheck,
           desktopInstances: preSwitchDesktopOut,
           wouldRestartDesktopInstances,
@@ -4794,63 +5081,68 @@ async function main() {
       return;
     }
 
-    // Pre-write race check after slow multi-account quota refresh: re-verify drain (with Credit risk) & local identity
-    if (!opts.ignoreRunning) {
-      const preWriteDrain = await checkActiveSessions(opts);
-      if (!preWriteDrain.clearToSwitch) {
-        await emitDrainBlockedResponse(
+    // Serialize the final drain, observation and one-shot write per platform.
+    let switchResult;
+    const lock = await acquireSwitchLock(server, opts);
+    try {
+      if (!opts.ignoreRunning) {
+        const preWriteDrain = await checkActiveSessions(opts);
+        if (!preWriteDrain.clearToSwitch) {
+          await emitDrainBlockedResponse(
+            server,
+            opts,
+            preWriteDrain,
+            "A new active session started (or drain probe failed) during quota refresh.",
+          );
+          return;
+        }
+      }
+      if (await checkActivity(lock.contended)) return;
+
+      try {
+        switchResult = await callCockpitAutomation(
           server,
-          opts,
-          preWriteDrain,
-          "A new active session started (or drain probe failed) during quota refresh.",
+          {
+            operation: "switch",
+            platform: opts.platform,
+            accountId: target.id,
+          },
+          Math.max(opts.timeoutMs, 120_000),
+        );
+      } catch (err) {
+        writeBoundedJson(
+          {
+            ok: false,
+            switched: false,
+            platform: opts.platform,
+            reason: "switch_receipt_unconfirmed",
+            remediation:
+              "Switch request failed or timed out after dispatch. Run read-only 'status' and client identity check before retrying to avoid duplicate writes.",
+            error: redactSensitiveText(err?.message || String(err)),
+          },
+          opts.maxChars,
+          1,
         );
         return;
       }
-    }
-    if (!verifyLocalIdentityStableBeforeAction(opts, snap, preSwitchDesktopOut)) return;
-
-    let switchResult;
-    try {
-      switchResult = await callCockpitAutomation(
-        server,
-        {
-          operation: "switch",
-          platform: opts.platform,
-          accountId: target.id,
-        },
-        Math.max(opts.timeoutMs, 120_000),
-      );
-    } catch (err) {
-      writeBoundedJson(
-        {
-          ok: false,
-          switched: false,
-          platform: opts.platform,
-          reason: "switch_receipt_unconfirmed",
-          remediation:
-            "Switch request failed or timed out after dispatch. Run read-only 'status' and client identity check before retrying to avoid duplicate writes.",
-          error: redactSensitiveText(err?.message || String(err)),
-        },
-        opts.maxChars,
-        1,
-      );
-      return;
-    }
-    if (!isValidSwitchReceipt(switchResult, opts.platform, target.id)) {
-      writeBoundedJson(
-        {
-          ok: false,
-          switched: false,
-          platform: opts.platform,
-          reason: "switch_receipt_unconfirmed",
-          remediation:
-            "Cockpit returned an empty, pending, or unconfirmed switch receipt. Run read-only 'status' and client identity check before retrying to avoid duplicate writes.",
-          cockpitReceipt: sanitizeReceipt(switchResult),
-        },
-        opts.maxChars,
-        1,
-      );
-      return;
+      if (!isValidSwitchReceipt(switchResult, opts.platform, target.id)) {
+        writeBoundedJson(
+          {
+            ok: false,
+            switched: false,
+            platform: opts.platform,
+            reason: "switch_receipt_unconfirmed",
+            remediation:
+              "Cockpit returned an empty, pending, or unconfirmed switch receipt. Run read-only 'status' and client identity check before retrying to avoid duplicate writes.",
+            cockpitReceipt: sanitizeReceipt(switchResult),
+          },
+          opts.maxChars,
+          1,
+        );
+        return;
+      }
+    } finally {
+      lock.release();
     }
 
     let instanceRestart;
@@ -4884,7 +5176,6 @@ async function main() {
           : {}),
         platform: opts.platform,
         strategy: opts.to ? "explicit_target" : opts.strategy,
-        ...(externalSwitchLandedOnUnusable ? { externalSwitchLandedOnUnusable: true } : {}),
         drainCheck,
         fromAccount: effectiveCurrentRow,
         targetAccount: target,
@@ -4912,7 +5203,10 @@ export {
   evaluatePlatformQuota,
   isCliOrDaemonProcess,
   isValidSwitchReceipt,
+  loadPlatformStatus,
+  observeSwitch,
   rankCandidates,
+  readPlatformSwitchActivity,
   redactSensitiveText,
   resolveRowByLocalCodex,
   sanitizeDesktopForOutput,
@@ -4921,10 +5215,18 @@ export {
   snapshotPlatformDesktopInstances,
 };
 
+function cliEntryPath(filePath) {
+  try {
+    return normalizeComparePath(fs.realpathSync(filePath));
+  } catch {
+    return normalizeComparePath(path.resolve(filePath));
+  }
+}
+
 function isDirectCliRun() {
   if (!process.argv[1]) return false;
   try {
-    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+    return cliEntryPath(process.argv[1]) === cliEntryPath(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }

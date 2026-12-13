@@ -43,6 +43,8 @@ node --check scripts/cockpit_switch.mjs
 node tests/test_credit_guards.mjs
 ```
 
+If caller-host protection blocks the switch tests, run `node tests/test_credit_guards.mjs --transport-only` to check directory links, connection handling, on-demand refreshes, switch history, and cross-process locking.
+
 ## Install as an Agent Skill
 
 The repository root is a standard Agent Skill package. Clone it into your host's skill directory (or any custom skill directory—agents resolve `scripts/cockpit_switch.mjs` relative to the loaded `SKILL.md` directory):
@@ -64,21 +66,27 @@ git clone https://github.com/cloudfortree/cockpit-account-switcher.git ~/.claude
 | :--- | :--- |
 | `node scripts/cockpit_switch.mjs platforms` | List the 23 built-in platform identifiers (offline) |
 | `node scripts/cockpit_switch.mjs platforms --live` | Query live supported platforms from local Cockpit-Tools |
-| `node scripts/cockpit_switch.mjs status --platform codex --refresh` | Request a live quota refresh from local Cockpit-Tools and display candidate rankings (no switch) |
+| `node scripts/cockpit_switch.mjs status --platform codex --refresh` | Refresh live quotas for the entire pool and display candidate rankings (no switch) |
 | `node scripts/cockpit_switch.mjs instances --platform codex` | Probe default desktop client instances and isolated multi-instances |
 | `node scripts/cockpit_switch.mjs drain-check --platform codex` | Probe active sessions on the same platform and report `drainState` |
 | `node scripts/cockpit_switch.mjs switch --platform codex --dry-run` | Refresh quotas and preview switch decision and restart plan (no switch) |
 
+When included quota reaches zero, check identity, limits, and billing risk in one read-only client call, then run `switch --allow-switch`. It checks for active sessions and external switches, reads the cached pool, and verifies the source and candidates live as needed (up to six concurrent requests). Run `drain-check` or `status --refresh` separately only for manual checks, troubleshooting, or diagnosis after a nonzero exit. See [automatic switching](SKILL.md#常规自动切号).
+
 ```bash
-# Standard single-step switch (includes caller-host protection, drain gate, quota/multi-workspace verification, and running desktop restart)
-EXHAUSTED_ACCOUNT_ID="codex_example_id"
+# Set OBSERVED_AT to the start of the previous read. Include --from-account-id if the original Cockpit ID is known.
 node scripts/cockpit_switch.mjs switch --platform codex \
-  --from-account-id "$EXHAUSTED_ACCOUNT_ID" \
+  --observed-at "$OBSERVED_AT" \
+  --from-email "$FROM_EMAIL" --from-workspace-id "$WORKSPACE_ID" \
   --strategy nearest-deadline --allow-switch
 
 # Generate a privacy-redacted status snapshot suitable for public issue reports
 node scripts/cockpit_switch.mjs status --platform codex --public-safe
 ```
+
+`--observed-at` accepts Unix seconds, milliseconds, or an ISO timestamp. Reuse the time of the `waiting_quota` event or the `observedAtIso` from an existing `status` or `drain-check` result. Omit the flag if unavailable. The CLI then uses its start time and the source identity.
+
+Before writing, the CLI acquires a per-platform lock and checks for intervening switches. If a person or another session switched accounts, the CLI preserves the active login and returns `switchDetected` and live quota in `currentAccount`. `already_switched_externally` confirms usable quota. For `external_switch_detected` or `external_identity_mismatch`, pause for review and a decision. Do not switch again automatically. See [switch detection and locking](references/protocol-and-quotas.md#切号观察与互斥).
 
 ## License
 

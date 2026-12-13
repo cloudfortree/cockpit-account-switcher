@@ -15,34 +15,35 @@ license: GPL-3.0-only
 
 # 多账号额度协同与自动切号
 
-通过 `Cockpit-Tools` 本地自动化协议与宿主/客户端能力，在用户已授权自动轮换的前提下，于套餐内周期额度耗尽时完成在途会话核查、单步账号切换、运行中桌面客户端按原态重启、服务凭据重载与任务恢复，同时严格隔离非套餐 `Credit`。
+适用于用户已授权自动轮换、账号在授权范围内且宿主允许切号的场景。常规流程只需本页，尽量 **1 轮确认 + 1 轮切换**，长驻桥接最多再用 **1 轮重连恢复**。
 
-## 分层调用契约
+## 常规自动切号
 
-- **核心独立 CLI**：[cockpit_switch.mjs](scripts/cockpit_switch.mjs) 不依赖任何外部 npm 包或 MCP 服务（需 Node.js `22.13.0+`），仅连接本地回环 `ws://127.0.0.1:<ws_port>`（`~/.cockpit_tools/server.json`，`automation_version === 1`）。调用时基于已加载 `SKILL.md` 所在目录定位脚本；`stdout` 经凭据/认证头脱敏后输出合法 JSON，公开分享诊断输出时追加 `--public-safe` 隐去邮箱、本机路径与个人标识。
-- **自动执行与人工确认分界**：
-  - **授权自动轮换**：在用户已授权自动切号、目标账号属于授权范围且宿主允许相关操作时，任一套餐周期窗口归零且池内存在其他已核实 `usable === true` 套餐号，单步执行 `switch --allow-switch`、重载认证并继续未完成任务（`--dry-run` 仅作可选预览）。
-  - **人工确认与安全停顿**：涉及动用/开启付费、`AI`、超额 `Credit`，兑换重置卡，切入纯余额账号，已确认全池套餐耗尽，或宿主审批策略/身份与排空状态无法确认时，停止派发并向用户汇报等待确认（配额拉取失败、身份冲突或筛选条件过窄优先按只读诊断核验，不误报为全池耗尽）。
-- **可选持久化桥接适配**：若宿主配置了具备身份查询、会话管理、认证重连与任务恢复能力的持久化桥接（如兼容的 Codex `app-server` MCP 服务），按 [可选持久化桥接适配](references/drain-and-recovery.md#可选持久化桥接适配) 联动；未配置时仅依赖核心 CLI 与客户端自身重载能力，无法确认在途会话或自动扣费风险时停止自动切号并报告待核验状态。
+1. **一次只读确认**。收到 `waiting_quota`、限流或发现周期额度归零时，从客户端或可选桥接一次读取生效邮箱、工作空间 ID、套餐周期余量与自动扣费风险。复用本轮有效结果。兼容接口显式传 `{ includeIdentity: true, includeRateLimits: true, reconcileQuota: false }`。
+   - 记下读取请求发出时刻 `OBSERVED_AT`（秒、毫秒或 ISO 时间），也可复用 `waiting_quota` 触发时间或已有 `status` / `drain-check` 的 `observedAtIso`。缺失时省略 `--observed-at`，脚本以启动时刻和来源身份兜底。
+   - 派发前以最近有效的周期额度为准。任一生效窗口 `remainingPercent <= 0` 或 `usedPercent >= 100` 即耗尽，即使未报限流或仍允许扣费调用。附加 `Credit` 和重置卡不计入套餐。若只读结果已显示当前生效号全部套餐周期均未耗尽（如 `ordinaryUsageAllowed !== false`、`usedPercent < 100` 且非纯 `Credit`），说明外部或其它对话已完成切号或额度已恢复：**立即跳过第 2 步，勿调用 `cockpit_switch.mjs` 或翻查旧日志，直接按第 3 步开启对账恢复**。
+   - **不要先单跑 `drain-check` 或 `status`（含无 `--refresh`），勿与只读确认并行调用脚本，也不要拉全量无过滤会话列表**。手动或外部切号由脚本检测。已知同账号仍有在途请求时按下方风险分流。
+2. **套餐归零后一步执行 `switch --allow-switch`**。以已加载的 `SKILL.md` 所在目录为根，代入上一步取得的原身份。以下为 Codex 示例。
 
-## 工具与命令路由表
+   ```bash
+   node scripts/cockpit_switch.mjs switch --platform codex --observed-at "$OBSERVED_AT" --from-email "$FROM_EMAIL" --from-workspace-id "$WORKSPACE_ID" --allow-switch
+   ```
 
-| 入口或能力 | 核心用途 | 参数与协议参考 |
-| :--- | :--- | :--- |
-| `node scripts/cockpit_switch.mjs platforms` | 列出内置及实时受支持平台标识符（`--live` 向本地 Cockpit 查询） | [全量支持平台与限额结构](references/protocol-and-quotas.md#全量支持平台与限额结构) |
-| `node scripts/cockpit_switch.mjs status` | 读取账号套餐周期额度、附加 `Credit` 风险标识、生效身份、桌面运行态及候选列表 | [脚本子命令与返回码契约](references/protocol-and-quotas.md#脚本子命令与返回码契约) |
-| `node scripts/cockpit_switch.mjs instances` | 探测目标平台默认桌面端主进程运行态、隔离多开实例与启动入口 | [桌面实例切号重启流程](references/drain-and-recovery.md#桌面实例切号重启流程) |
-| `node scripts/cockpit_switch.mjs drain-check` | 探测同平台活跃会话，输出 `drainState`（活跃未结、探测异常或无内置探测能力均以退出码 `3` 阻断） | [活跃会话排空核查载荷](references/drain-and-recovery.md#活跃会话排空核查载荷) |
-| `node scripts/cockpit_switch.mjs switch` | 单次调用依次完成宿主进程树自保护、排空门禁、实时配额与多工作空间身份核验、切号及运行中桌面重启（`--allow-switch` / `--dry-run`） | [脚本子命令与返回码契约](references/protocol-and-quotas.md#脚本子命令与返回码契约) |
-| 可选宿主 / MCP 桥接接口 | 当宿主具备持久化会话桥接时，用于核验实时身份/限额、止损中断扣费会话、重连服务与按终态续跑 | [可选持久化桥接适配](references/drain-and-recovery.md#可选持久化桥接适配) |
-| 原生 `request.automation` WebSocket | 脚本外的底层回环协议契约（`platforms`、`list`、`quota`、`switch` 及网关成员池） | [本地 WebSocket 协议契约](references/protocol-and-quotas.md#本地-websocket-协议契约) |
+   - 已知原 Cockpit 账号 ID 时追加 `--from-account-id <id>`，无需为查 ID 刷全池。无工作空间的平台省略工作空间参数。客户端已确认归零且缓存可能滞后时追加 `--current-exhausted`。默认 `--strategy nearest-deadline`，按用户指定策略或 `--to <id>` 调整。
+   - 单次调用完成宿主自保护、排空、多工作空间核验、缓存初筛、按需实时刷新、持锁复核、切号和运行中桌面重启。只自动切入实时核实 `usable === true` 的套餐号。转入后台时等待原回执，禁止重切。
+   - **从读取开始到写盘前，检测到手动或其他对话切号即停止覆写**，包括切回原号。查看 `switchDetected` 与 `currentAccount` 实时额度。`external_switch_detected`（新号不可用）或 `external_identity_mismatch`（身份不明）时暂停派发，报告并等待决定。
+3. **重载并续跑**。退出码为 `0` 时，`switched: true` 或 `already_switched_externally` 表示需要重载认证，`current_account_still_usable` 表示原号可继续使用。
+   - **摘要新鲜**（无 `staleQuotaNote` 且 `summaryStale !== true`）时，长驻桥接重连后一次查询身份与限额并允许对账恢复（兼容参数 `{ includeIdentity: true, includeRateLimits: true, reconcileQuota: true }`），同轮按 `threadId` 查询原会话。无需先只读再对账。
+   - 核对生效身份和套餐余量。已 `running` 则跟进，仍挂起且有未完成任务才恢复。已完成则按原授权推进下一步或交付，保留待用户确认项。
 
-## 自动切号与恢复流程
+## 异常与确认边界
 
-1. **套餐耗尽判定**：`usable` 仅认已核实的套餐内周期额度（全部生效窗口 `remainingPercent > 0` / `usedPercent < 100` 且 `creditOnly === false`），附加 `Credit` 与重置卡不计入。继续派发新请求前以最近有效客户端周期额度判定（过期/缺失时先刷新核验）；任一套餐周期归零——即使上个 Turn 正常收尾未报限流，或服务端因 `Credit` 回退仍返回允许调用——即进入切号流程。详见 [Credit 隔离与防误用细则](references/protocol-and-quotas.md#credit-隔离与防误用细则) 与 [多窗口限额与字段防误判](references/protocol-and-quotas.md#多窗口限额与字段防误判)。
-2. **在途会话处理**：禁止在当前编排宿主自身活跃进程树内自切宿主平台（脚本基于系统进程树探测以退出码 `3` 阻断，不可由 `--ignore-running` 绕过；进程枚举异常亦阻断）。存在同账号在途会话时，以客户端实时数据优先核对自动扣费风险：
-   - **无自动扣费风险（含仅持未兑换重置卡）**：等待同账号其余在途会话产出结果后再切号。
-   - **自动扣费已开启且套餐归零**（或 `creditBurnWarning: true`）：在宿主与用户授权允许的前提下停止派发并暂停/中断已核实同账号扣费会话，复查排空确认空闲后切号；返回 `creditRiskStatus: "unknown"` 或 `drain_unverified` 时先做客户端核验再决定。详见 [活跃会话排空核查载荷](references/drain-and-recovery.md#活跃会话排空核查载荷)。
-3. **自动切号**：排空确认空闲后读取客户端实时身份与周期窗口，单步执行 `switch --allow-switch` 并传入原身份标识与选号策略（客户端已归零而 Cockpit 缓存滞后时加 `--current-exhausted`），按 `switched: true`、`already_switched_externally`、`current_account_still_usable`、退出码 `1`（只读身份/回执复核）或退出码 `4`（凭据已落盘、仅重启桌面端、禁止重切）分流。详见 [切号前双重核验载荷](references/drain-and-recovery.md#切号前双重核验载荷)、[候选账号排序公式](references/drain-and-recovery.md#候选账号排序公式) 与 [桌面实例切号重启流程](references/drain-and-recovery.md#桌面实例切号重启流程)。
-4. **认证重载与任务恢复**：切号或确认外部切至健康号后，重载客户端或长驻服务认证并按会话终态继续授权范围内的未完成任务（过期摘要须先核验实时额度再续跑）；若宿主配置了可选持久化 MCP 桥接，按 [可选持久化桥接适配](references/drain-and-recovery.md#可选持久化桥接适配) 重连对账并按六态分流续跑。详见 [长驻服务状态同步](references/drain-and-recovery.md#长驻服务状态同步)。
-5. **全池耗尽处置**：退出码 `2` 时按 `reason` 精确分流（`no_eligible_candidates` / `quota_status_unverified` / `no_accounts_configured` / `explicit_target_unusable` 与 `no_usable_accounts`）；仅在确认全池套餐耗尽时停派并汇报 `nextEarliestResetAt` 及 `accountsWithCreditsOnly`，严禁自行消耗 `Credit` 或兑换重置卡。详见 [全池不可用状态与恢复时间](references/drain-and-recovery.md#全池不可用状态与恢复时间)。
+- **扣费与在途请求**。无自动扣费风险时等待同账号在途请求自然完成。套餐归零且已开启自动扣费或 `creditBurnWarning: true` 时，停止派发，仅在授权范围内暂停或中断已核实的同账号扣费会话。无法确认风险、身份或排空状态时暂停并报告。详见[排空与止损](references/drain-and-recovery.md#活跃会话排空核查载荷)。
+- **过期摘要或非零退出**。出现 `staleQuotaNote` / `summaryStale: true` 或切号异常时，先只读核验（`reconcileQuota: false`），确认身份与实时套餐额度健康后再恢复。详见[可选桥接排障](references/drain-and-recovery.md#可选持久化桥接适配)。
+- **退出码**。`1` 只读复核身份与回执。`2` 按 [reason](references/drain-and-recovery.md#全池不可用状态与恢复时间) 分流，查询失败或筛选排除不能判为全池耗尽。`3` 排空、宿主自保护或探测异常阻断，禁止绕过。`4` 凭据已落盘，仅修复[桌面重启](references/drain-and-recovery.md#桌面实例切号重启流程)，禁止重切。
+- **人工确认**。严禁自行启用或消耗付费、AI、超额 `Credit`、切入纯余额账号或兑换重置卡。确认全池耗尽（`no_usable_accounts`）时停派，汇报 `nextEarliestResetAt` 与 `accountsWithCreditsOnly`，等待用户决定。
+
+## 运行与排障
+
+- [核心 CLI](scripts/cockpit_switch.mjs) 需 Node.js `22.13.0+`，无第三方依赖，桥接可选。仅连接本地回环 `ws://127.0.0.1:<ws_port>`（`~/.cockpit_tools/server.json`，`automation_version === 1`）。JSON 默认脱敏凭据与认证头，公开分享时加 `--public-safe` 隐去邮箱、路径与个人标识。
+- 仅在手动巡检、排障或 `switch` 非零退出后按需单跑 `drain-check`、`status --refresh`。用 `platforms` 查平台、`instances` 查桌面、`switch --dry-run` 预览。详见[命令与协议](references/protocol-and-quotas.md#脚本子命令与返回码契约)、[额度判定](references/protocol-and-quotas.md#credit-隔离与防误用细则)和[选号策略](references/drain-and-recovery.md#候选账号排序公式)。

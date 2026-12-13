@@ -5,6 +5,7 @@
 ## 目录
 
 - [本地 WebSocket 协议契约](#本地-websocket-协议契约)
+- [切号观察与互斥](#切号观察与互斥)
 - [全量支持平台与限额结构](#全量支持平台与限额结构)
 - [Credit 隔离与防误用细则](#credit-隔离与防误用细则)
 - [多窗口限额与字段防误判](#多窗口限额与字段防误判)
@@ -50,6 +51,14 @@ Cockpit-Tools 桌面端启动后在 `~/.cockpit_tools/server.json`（可通过 `
   - `switch`：`{ "operation": "switch", "platform": "<platform>", "accountId": "<id>" }`
   - `api_members` / `api_add` / `api_remove`：网关成员池查询与增删（传入 `"accountIds": ["<id>"]`）
 - **响应帧（`response.automation`）**：按相同 `requestId` 匹配；`payload.status === "ok"` 时读取 `payload.data`，为 `"error"` 时读取 `payload.code` 与 `payload.message`。
+- **连接竞争**。配额请求最多 6 路并发。只读 `list` / `quota` 遇建连拒绝、关闭码 `1013` 或回包前断开时有限退避重试。并发查询遇抢占则转串行补查。服务端已返回的业务错误按账号隔离。`switch` 写盘请求只发送一次，回执不明时只读复核。
+
+## 切号观察与互斥
+
+- **起点**。`status`、`drain-check` 输出请求开始时刻 `observedAtIso`，可探得时另附最近切号信号时间 `latestSwitchAtIso`。`switch --observed-at <time>` 接受 Unix 秒、毫秒或 ISO 8601 时间。传读取请求开始时刻或限额事件时间。省略时用脚本启动时刻和来源身份，无法仅靠启动时间追溯更早的同号往返。
+- **只读证据**。按平台检查账号 SQLite 的 `summaries.last_used` 与 `account_index_state.state.current_id`、`switch_history.sqlite` 中对应 `scope` 的 `history.timestamp`、账号列表的 `last_used` / `lastUsed` / `switchedAt` 与当前标记，以及 Codex `auth.json` 的修改时间和身份。秒级记录只计严格晚于起点所在秒的记录，毫秒级时间按毫秒比较。凭据文件重写也可能触发保守停顿。
+- **互斥**。写盘前独占 Cockpit 目录下的 `.cockpit_switch_<platform>.lock`，短暂退避等待同平台调用，回收死进程或超时旧锁。持锁重新排空、读列表并与启动快照比较，直至写盘操作返回或失败后释放。锁仅协调遵守该约定的脚本进程。
+- **观察结果**。发现记录前移、当前身份变化或来源不符时返回 `switched: false`，附 `switchDetected` 的信号与时间、实时 `currentAccount`、`localClientIdentity`、`desktopInstances`。切回原号也停止覆写。已实刷的生效账号复用本次结果，其他账号先实时查询。发生歧义时返回的账号仅供排障。详见[结果分流](drain-and-recovery.md#切号前双重核验载荷)。
 
 ## 全量支持平台与限额结构
 
@@ -118,11 +127,11 @@ Cockpit-Tools 桌面端启动后在 `~/.cockpit_tools/server.json`（可通过 `
 | `status` | `[--platform <p>] [--refresh] [--strategy <nearest-deadline\|most-remaining\|earliest-reset>] [--offset <n>] [--limit <n>] [--max-chars <512..500000>] [--public-safe]` | 查询账号列表、套餐周期窗口余量、`extraCredits`、`creditProtectionTriggered`、`quotaErrors`、生效身份、桌面运行态及候选排序（`--refresh` 会向 Cockpit 请求实时配额，不发出切号指令） |
 | `instances` | `[--platform <p>] [--desktop-exe <path>] [--public-safe]` | 探测目标平台默认桌面端主进程（`wasRunningBeforeSwitch`、`runningInstances`）、多开隔离实例、宿主进程树自保护态与启动入口 |
 | `drain-check` | `[--platform <p>] [--active-window-sec <sec>] [--exclude-thread <ids>] [--exclude-conversation <ids>] [--process-names <names>] [--public-safe]` | 检查本地会话日志、受限回环宿主接口（禁止重定向）或指定进程是否仍有运行中会话，返回 `probeSupported`、`drainState`（`confirmed_clear \| running \| unverified`）、`clearToSwitch`、`probeErrors`（目录扫描上限 6 层，超限或读取异常记入 `probeErrors`；无本地探测能力时 `drainState: "unverified"` 且 `clearToSwitch: false`） |
-| `switch` | `[--platform <p>] [--strategy <mode> \| --to <id>] [--from-account-id <id>] [--from-workspace-id <uuid>] [--from-email <email>] [--current-exhausted] [--desktop-exe <path>] [--no-restart-instances] [--launch-client] [--restart-timeout-ms <ms>] [--max-chars <512..500000>] [--public-safe] (--allow-switch \| --dry-run)` | 单次调用内依次执行宿主进程树自保护（进程枚举异常亦阻断）、排空门禁（与写盘前复查共用单账号三态风险判定）、实时配额与多工作空间正/反向身份核验、提前恢复路径身份复核、写盘前回执多字段全量确认及运行中桌面端重启（`--dry-run` 会执行配额刷新并预览决策，但不发出 `switch` 写盘指令） |
+| `switch` | `[--platform <p>] [--strategy <mode> \| --to <id>] [--observed-at <time>] [--from-account-id <id>] [--from-workspace-id <uuid>] [--from-email <email>] [--current-exhausted] [--desktop-exe <path>] [--no-restart-instances] [--launch-client] [--restart-timeout-ms <ms>] [--max-chars <512..500000>] [--public-safe] (--allow-switch \| --dry-run)` | 单次调用执行宿主自保护、排空、缓存初筛、按需实时核验、多工作空间与外部切号检查。写盘前持锁复核，写盘后检查回执并按原态重启桌面。`--dry-run` 仅刷新和预览。 |
 
 - **退出码语义**：
   - `0`：执行成功（`status`、`instances`、`drain-check` 确认空闲、`--dry-run` 预览、`switch --allow-switch` 切号及桌面重启确认成功，或已唯一核实 `usable === true` 的 `already_switched_externally` / `current_account_still_usable`）。
-  - `1`：CLI 参数错误（含缺值后紧跟 `--flag` 或 `--max-chars < 512`）、Cockpit 未启动/通信异常、`external_identity_mismatch`（身份或工作空间变化无法唯一证明，或刷新期间本地身份消失/变更）或 `switch_receipt_unconfirmed`（回执为空/否定/未完成、目标账号多字段任一冲突、平台冲突或分发后超时异常）。
+  - `1` 表示参数或通信异常、`external_switch_detected`（期间已切号且当前套餐不可用或未核实）、`external_identity_mismatch`（身份或工作空间无法唯一证明）或 `switch_receipt_unconfirmed`（回执不明、目标冲突或分发后超时）。暂停派发，只读核验，禁止自动覆写。
   - `2`：无可用目标/候选，按 `reason` 区分：`no_usable_accounts`（全池核实耗尽/纯余额，存在可动用 Credit/重置卡时置 `creditConfirmationRequired: true` 并附带含 `recoveryResetAtIncomplete` 的 `accountsWithCreditsOnly[]`）、`no_accounts_configured`、`explicit_target_unusable`（`--force-current` 仅允许已核实且具可动用 Credit 的目标）、`no_eligible_candidates`、`quota_status_unverified`。
   - `3`：存在运行中会话（`sibling_sessions_still_running`）、无本地探测能力且未人工确认（`drain_unverified`）、排空探测异常或扫描超深（`drain_probe_failed`）、系统进程枚举异常（`desktop_probe_failed`）或运行于目标宿主进程树内（`caller_host_session_active`，不可由 `--ignore-running` 绕过）。
   - `4`：凭据已切换落盘（`switched: true`），但运行中桌面客户端重启未完成或发生异常（`switched_but_instance_restart_failed`，含异步 `spawn` 失败）；严禁重跑 `switch`，仅允许重新启动桌面客户端并按恢复提示核验续跑。

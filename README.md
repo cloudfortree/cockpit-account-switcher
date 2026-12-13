@@ -43,6 +43,8 @@ node --check scripts/cockpit_switch.mjs
 node tests/test_credit_guards.mjs
 ```
 
+若宿主自保护阻断切号用例，可用 `node tests/test_credit_guards.mjs --transport-only` 单独验证目录链接、连接兼容性、按需刷新、切号记录与多进程互斥。
+
 ## 安装为 Agent Skill
 
 本仓库根目录即为标准 Agent Skill 包，可按所用宿主克隆到对应技能目录（或任意自定义技能目录，代理按已加载 `SKILL.md` 所在目录定位 `scripts/cockpit_switch.mjs`）：
@@ -64,21 +66,27 @@ git clone https://github.com/cloudfortree/cockpit-account-switcher.git ~/.claude
 | :--- | :--- |
 | `node scripts/cockpit_switch.mjs platforms` | 仅输出脚本内置 23 个平台标识符（离线） |
 | `node scripts/cockpit_switch.mjs platforms --live` | 向本地 Cockpit-Tools 查询实时支持平台 |
-| `node scripts/cockpit_switch.mjs status --platform codex --refresh` | 请求本地 Cockpit-Tools 刷新并展示额度与候选排序（不发出切号） |
+| `node scripts/cockpit_switch.mjs status --platform codex --refresh` | 实时刷新全池配额并展示候选排序（不发出切号） |
 | `node scripts/cockpit_switch.mjs instances --platform codex` | 探测当前系统默认桌面实例与多开隔离实例 |
 | `node scripts/cockpit_switch.mjs drain-check --platform codex` | 探测同平台活跃会话与 `drainState` |
 | `node scripts/cockpit_switch.mjs switch --platform codex --dry-run` | 刷新配额并预览切换决策与预计重启行为（不发出切号） |
 
+常规额度归零时，一次只读确认客户端身份、限额与扣费风险，直接执行 `switch --allow-switch`。脚本内置排空与外部切号核验，先读全池缓存，再按需实时核实来源和候选（最多 6 路并发）。仅在巡检、排障或非零退出后单跑 `drain-check` 或 `status --refresh`。详见[常规自动切号](SKILL.md#常规自动切号)。
+
 ```bash
-# 常规单步切号（内置宿主进程树自保护、排空门禁、配额/多工作空间核验与运行中桌面重启）
-EXHAUSTED_ACCOUNT_ID="codex_example_id"
+# OBSERVED_AT 为上次读取请求的开始时间。已知原 Cockpit 账号 ID 时一并传入 --from-account-id
 node scripts/cockpit_switch.mjs switch --platform codex \
-  --from-account-id "$EXHAUSTED_ACCOUNT_ID" \
+  --observed-at "$OBSERVED_AT" \
+  --from-email "$FROM_EMAIL" --from-workspace-id "$WORKSPACE_ID" \
   --strategy nearest-deadline --allow-switch
 
 # 生成适合公开 Issue 排查的隐私脱敏状态快照
 node scripts/cockpit_switch.mjs status --platform codex --public-safe
 ```
+
+`--observed-at` 接受 Unix 秒、毫秒或 ISO 时间，可复用 `waiting_quota` 触发时间或已有 `status` / `drain-check` 的 `observedAtIso`。缺失时省略该参数，以脚本启动时刻与来源身份兜底。
+
+同平台切号在写盘前持锁复核。检测到手动或其他对话切号时，保留当前登录并返回 `switchDetected` 与 `currentAccount` 的实时配额。`already_switched_externally` 表示已核实可用。`external_switch_detected` 或 `external_identity_mismatch` 表示应暂停观察并等待决定，禁止自动覆写。详见[切号观察与互斥](references/protocol-and-quotas.md#切号观察与互斥)。
 
 ## 许可证（License）
 

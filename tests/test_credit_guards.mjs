@@ -5,14 +5,21 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
   PLATFORMS,
   PLATFORM_DESKTOP_SPECS,
+  buildCompactSyncHint,
+  detectExternalSwitch,
   evaluatePlatformQuota,
   isCliOrDaemonProcess,
+  loadPlatformStatus,
+  observeSwitch,
+  readPlatformSwitchActivity,
   redactSensitiveText,
   snapshotPlatformDesktopInstances,
 } from "../scripts/cockpit_switch.mjs";
@@ -73,9 +80,11 @@ function buildIsolatedEnv(extra) {
   return { ...env, ...extra };
 }
 
+const transport = {};
 function createMockCockpitServer(handler) {
   return new Promise((resolve) => {
     const srv = http.createServer();
+    let occupied = 0;
     srv.on("clientError", (_err, sock) => sock.destroy());
     srv.on("upgrade", (req, socket) => {
       socket.on("error", () => {});
@@ -90,8 +99,18 @@ function createMockCockpitServer(handler) {
           "Connection: Upgrade\r\n" +
           `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
       );
+      const rejectBusy = () => {
+        transport.rejections++;
+        socket.end(Buffer.from([0x88, 2, 0x03, 0xf5])); // 1013 Try Again Later
+      };
+      if (transport.singleSlot && occupied) {
+        rejectBusy();
+        return;
+      }
+      occupied++;
+      socket.once("close", () => occupied--);
       let buf = Buffer.alloc(0);
-      socket.on("data", (chunk) => {
+      socket.on("data", async (chunk) => {
         buf = Buffer.concat([buf, chunk]);
         while (buf.length >= 2) {
           const opcode = buf[0] & 0x0f;
@@ -116,14 +135,23 @@ function createMockCockpitServer(handler) {
             for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
           }
           if (opcode === 0x8) {
+            if (transport.closeDelay) await delay(transport.closeDelay);
             socket.end();
             return;
           }
           if (opcode === 0x1) {
             const msg = JSON.parse(payload.toString("utf8"));
+            if (transport.rejectRead?.(msg.payload.command)) {
+              rejectBusy();
+              return;
+            }
             let respObj;
             try {
-              const replyData = handler(msg.payload.command);
+              const replyData = await handler(msg.payload.command);
+              if (transport.rejectWrite && msg.payload.command.operation === "switch") {
+                rejectBusy();
+                return;
+              }
               respObj = {
                 type: "response.automation",
                 payload: {
@@ -268,13 +296,13 @@ fs.mkdirSync(claudeProjectsDir, { recursive: true });
 
 let scenario = {};
 let commandTrace = [];
-const { server, port } = await createMockCockpitServer((cmd) => {
+const { server, port } = await createMockCockpitServer(async (cmd) => {
   commandTrace.push(`${cmd.operation}:${cmd.accountId || cmd.platform || ""}`);
-  if (typeof scenario.onCommand === "function") scenario.onCommand(cmd);
+  if (typeof scenario.onCommand === "function") await scenario.onCommand(cmd);
   if (cmd.operation === "platforms") return scenario.platforms || [...PLATFORMS, "future_ai"];
   if (cmd.operation === "list") return scenario.accounts || [];
   if (cmd.operation === "quota") {
-    const q = scenario.quotas[cmd.accountId];
+    const q = (cmd.refresh ? scenario.liveQuotas?.[cmd.accountId] : undefined) ?? scenario.quotas[cmd.accountId];
     if (q instanceof Error) throw q;
     return { quota: q };
   }
@@ -310,7 +338,7 @@ const envBase = {
 const now = Math.floor(Date.now() / 1000);
 const denyDirsToRestore = [];
 
-try {
+async function testCreditGuards() {
   // Test 01: Exhausted included quota with Credits armed switches in 1 step; dry-run uses onSuccessfulSwitch; healthy target clean
   clearLocalCodexAuth(codexHome);
   scenario = {
@@ -342,7 +370,7 @@ try {
     },
   };
   let r = await runCli(["switch", "--platform", "codex", "--from-account-id", "codex_cur", "--dry-run"], envBase);
-  assert.equal(r.code, 0);
+  assert.equal(r.code, 0, r.json?.reason);
   assert.equal(r.json.dryRun, true);
   assert.equal(r.json.fromAccount.usable, false);
   assert.equal(r.json.fromAccount.extraCredits.burnRiskActive, true);
@@ -358,7 +386,7 @@ try {
   assert.match(r.json.postSwitchSyncHint, /resume/i);
   console.log("PASS Test 01: Exhausted included quota with Credits armed switches in 1 step and keeps healthy targets clean");
 
-  // Test 02: External switch onto credit-only account auto-routes to healthy candidate
+  // Test 02: Preserve an external switch onto a credit-only account.
   scenario = {
     accounts: [
       { id: "codex_a", email: "a@example.com", name: "A", plan: "team", current: false },
@@ -372,11 +400,13 @@ try {
     },
   };
   r = await runCli(["switch", "--platform", "codex", "--from-account-id", "codex_a", "--dry-run"], envBase);
-  assert.equal(r.code, 0);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.switched, false);
+  assert.equal(r.json.reason, "external_switch_detected");
   assert.equal(r.json.dryRun, true);
-  assert.equal(r.json.externalSwitchLandedOnUnusable, true);
-  assert.equal(r.json.wouldSwitchTo.id, "codex_c");
-  console.log("PASS Test 02: External switch onto credit-only account auto-routes to healthy candidate");
+  assert.equal(r.json.currentAccount.creditOnly, true);
+  assert.equal(r.json.wouldSwitchTo, undefined);
+  console.log("PASS Test 02: External credit-only account stops automatic selection");
 
   // Test 03: --current-exhausted excludes exhausted source from candidates and explicit --to
   scenario = {
@@ -558,19 +588,20 @@ try {
   assert.equal(r.code, 1);
   assert.equal(r.json.reason, "external_identity_mismatch");
 
-  // With positive UUID mapping only on codex_wb -> detects client is actually on exhausted codex_wb and switches to healthy codex_wa (NEVER current_account_still_usable!)
+  // Positive UUID mapping identifies the exhausted client without writing back to the indexed account.
   scenario.accounts[1].workspaceAccountId = "ws-bbbb-2222";
   r = await runCli(
     ["switch", "--platform", "codex", "--from-account-id", "codex_wa", "--no-restart-instances", "--allow-switch"],
     envBase,
   );
-  assert.equal(r.code, 0);
-  assert.equal(r.json.switched, true);
-  assert.equal(r.json.targetAccount.id, "codex_wa");
+  assert.equal(r.code, 1);
+  assert.equal(r.json.switched, false);
+  assert.equal(r.json.reason, "external_switch_detected");
+  assert.equal(r.json.currentAccount.id, "codex_wb");
   clearLocalCodexAuth(codexHome);
   console.log("PASS Test 11: Detect workspace changes and ambiguity with matching email/plan even when Cockpit index unchanged");
 
-  // Test 12: External switch onto credit-only B with --current-exhausted on stale-cached A auto-selects C
+  // Test 12: Neither --current-exhausted nor --to overrides an external switch.
   commandTrace = [];
   scenario = {
     accounts: [
@@ -588,18 +619,21 @@ try {
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--from-email", "a@example.com", "--current-exhausted", "--no-restart-instances", "--allow-switch"],
     envBase,
   );
-  assert.equal(r.code, 0);
-  assert.equal(r.json.switched, true);
-  assert.equal(r.json.externalSwitchLandedOnUnusable, true);
-  assert.equal(r.json.targetAccount.id, "codex_c");
-  assert.ok(commandTrace.includes("switch:codex_c") && !commandTrace.includes("switch:codex_a"));
+  assert.equal(r.code, 1);
+  assert.equal(r.json.switched, false);
+  assert.equal(r.json.reason, "external_switch_detected");
+  assert.equal(r.json.currentAccount.id, "codex_b");
+  assert.equal(r.json.currentAccount.creditOnly, true);
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
 
   r = await runCli(
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--to", "codex_a", "--current-exhausted", "--dry-run"],
     envBase,
   );
-  assert.equal(r.code, 2);
-  console.log("PASS Test 12: External switch combined with --current-exhausted selects healthy C and never re-selects A");
+  assert.equal(r.code, 1);
+  assert.equal(r.json.switched, false);
+  assert.equal(r.json.reason, "external_switch_detected");
+  console.log("PASS Test 12: External switches take precedence over --current-exhausted and --to");
 
   // Test 13: Mixed exhausted + unverified -> quota_status_unverified; empty pool -> no_accounts_configured
   scenario = {
@@ -942,7 +976,7 @@ try {
   assert.equal(r.json.accountsWithCreditsOnly[0].recoveryResetAtIncomplete, true);
   console.log("PASS Test 21: recoveryResetAtIncomplete preserved across full and bounded projections");
 
-  // Test 22: Reverse identity conflict applies effectiveExhaustedIds before Gate 2 external-switch decision
+  // Test 22: Reverse identity conflict blocks even with --current-exhausted.
   writeLocalCodexAuth(codexHome, {
     email: "a@example.com",
     planType: "team",
@@ -966,10 +1000,10 @@ try {
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--from-workspace-id", "ws-a", "--from-email", "a@example.com", "--current-exhausted", "--no-restart-instances", "--allow-switch"],
     envBase,
   );
-  assert.equal(r.code, 0);
-  assert.equal(r.json.switched, true);
-  assert.equal(r.json.targetAccount.id, "codex_c");
-  assert.ok(commandTrace.includes("switch:codex_c") && !commandTrace.includes("switch:codex_a"));
+  assert.equal(r.code, 1);
+  assert.equal(r.json.switched, false);
+  assert.equal(r.json.reason, "external_identity_mismatch");
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
 
   r = await runCli(
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--from-workspace-id", "ws-a", "--from-email", "a@example.com", "--dry-run"],
@@ -979,7 +1013,7 @@ try {
   assert.equal(r.json.reason, "external_identity_mismatch");
   assert.equal(r.json.postSwitchSyncHint, undefined);
   clearLocalCodexAuth(codexHome);
-  console.log("PASS Test 22: Reverse identity conflict enforces effectiveExhaustedIds before Gate 2");
+  console.log("PASS Test 22: Reverse identity conflict prevents overwriting external changes");
 
   // Test 23: Pre-write local identity disappearance, field loss, or sudden appearance all fail closed
   for (const mode of ["disappear", "lose_fields", "appear_from_null"]) {
@@ -1134,7 +1168,7 @@ try {
   assert.ok(r.stdout.length <= 512);
   assert.equal(r.json.switched, true);
   assert.equal(r.json.reason, "switched_but_instance_restart_failed");
-  assert.match(r.json.postSwitchSyncHint, /do NOT re-switch.*reload credentials.*resume/i);
+  assert.match(r.json.postSwitchSyncHint, /do NOT re-switch.*verify live identity and quota.*reload credentials.*resume/i);
 
   scenario.quotas.codex_b = { status: "stale", updatedAt: now - 3600, data: { hourly: { remainingPercent: 100, resetAt: now + 3600 } } };
   r = await runCli(["switch", "--platform", "codex", "--max-chars", "512", "--dry-run"], envBase);
@@ -1204,10 +1238,10 @@ try {
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--from-workspace-id", "ws-wa", "--from-email", "same@example.com", "--current-exhausted", "--no-restart-instances", "--allow-switch"],
     envBase,
   );
-  assert.equal(r.code, 0);
-  assert.equal(r.json.switched, true);
-  assert.notEqual(r.json.targetAccount.id, "codex_a");
-  assert.ok(commandTrace.some((c) => c.startsWith("switch:") && c !== "switch:codex_a"));
+  assert.equal(r.code, 1);
+  assert.equal(r.json.switched, false);
+  assert.equal(r.json.reason, "external_identity_mismatch");
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
 
   r = await runCli(
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--from-workspace-id", "ws-wa", "--from-email", "same@example.com", "--dry-run"],
@@ -1304,9 +1338,12 @@ try {
       };
     }
     r = await runCli(["switch", "--platform", "codex", "--from-account-id", "codex_a", "--no-restart-instances", "--allow-switch"], envBase);
-    assert.equal(r.code, 1);
-    assert.equal(r.json.reason, "external_identity_mismatch");
-    assert.equal(r.json.postSwitchSyncHint, undefined);
+    const onB = branch === "current_account_still_usable";
+    assert.equal(r.code, onB ? 0 : 1);
+    assert.equal(r.json.reason, onB ? "already_switched_externally" : "external_switch_detected");
+    assert.equal(r.json.currentAccount.id, onB ? "codex_b" : "codex_a");
+    assert.equal(r.json.switched, false);
+    assert.ok(r.json.switchDetected.signals.includes("client_identity"));
   }
   clearLocalCodexAuth(codexHome);
   console.log("PASS Test 31: Early-return branches re-verify local identity after quota refresh");
@@ -1358,7 +1395,7 @@ try {
   assert.ok(r.stdout.length <= 512);
   assert.equal(r.json.switched, true);
   assert.equal(r.json.summaryStale, true);
-  assert.match(r.json.postSwitchSyncHint, /do NOT re-switch.*Verify live quota first.*reload credentials.*resume/i);
+  assert.match(r.json.postSwitchSyncHint, /do NOT re-switch.*verify live identity and quota.*reload credentials.*resume/i);
   console.log("PASS Test 33: Stale target with exit-4 desktop failure preserves complete 512-char recovery order");
 
   // Test 34: Multi-token HTTP Authorization, Proxy-Authorization, Cookie (including braces), Set-Cookie, and CSRF header redaction
@@ -1583,7 +1620,7 @@ try {
   assert.equal(r.json.reason, "external_identity_mismatch");
   assert.equal(r.json.postSwitchSyncHint, undefined);
 
-  // Even when omitting --from-workspace-id (e.g. README minimal command with only --from-account-id), 3 same-identity workspaces MUST fail closed!
+  // Even when omitting --from-workspace-id, 3 same-identity workspaces MUST fail closed!
   r = await runCli(
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--no-restart-instances", "--allow-switch"],
     envBase,
@@ -1592,19 +1629,25 @@ try {
   assert.equal(r.json.reason, "external_identity_mismatch");
   assert.equal(r.json.postSwitchSyncHint, undefined);
 
-  // When Cockpit exposes explicit workspaceAccountId mapping, ws-wc resolves positively to exhausted C and switches to healthy B
+  // A positive workspace mapping identifies the exhausted C without replacing it.
   scenario.accounts[0].workspaceAccountId = "ws-wa";
   scenario.accounts[1].workspaceAccountId = "ws-wb";
   scenario.accounts[2].workspaceAccountId = "ws-wc";
+  const workspaceRefreshes = [];
+  scenario.onCommand = (cmd) => {
+    if (cmd.operation === "quota" && cmd.refresh) workspaceRefreshes.push(cmd.accountId);
+  };
   r = await runCli(
     ["switch", "--platform", "codex", "--from-account-id", "codex_a", "--from-workspace-id", "ws-wa", "--from-email", "trio@example.com", "--current-exhausted", "--no-restart-instances", "--allow-switch"],
     envBase,
   );
-  assert.equal(r.code, 0);
-  assert.equal(r.json.switched, true);
-  assert.equal(r.json.targetAccount.id, "codex_b");
+  assert.equal(r.code, 1);
+  assert.equal(r.json.switched, false);
+  assert.equal(r.json.reason, "external_switch_detected");
+  assert.equal(r.json.currentAccount.id, "codex_c");
+  assert.deepEqual(workspaceRefreshes.sort(), ["codex_a", "codex_b", "codex_c"]);
   clearLocalCodexAuth(codexHome);
-  console.log("PASS Test 37: Three same-identity workspaces fail closed without UUID mapping and switch cleanly with mapping");
+  console.log("PASS Test 37: Three workspaces fail closed without mapping and report live quota with mapping");
 
   // Test 38: Unprobed platform returns drain_unverified; CLI host ancestor & process probe errors fail closed; scan depth > 6 reported
   r = await runCli(["drain-check", "--platform", "cursor"], envBase);
@@ -1754,8 +1797,625 @@ try {
     assert.equal(r.json.accounts[0].usable, false, `CLI status for ${p} empty payload must fail closed`);
   }
   console.log("PASS Test 40: All 23 built-in platforms matrix, Grok fail-closed, and string window parsing verified");
+}
 
-  console.log("\nAll 40 regression tests passed.");
+async function testCliTransport() {
+  // Test 41: Node resolves the main module to its real path but keeps the linked argv entry.
+  const linkedScripts = path.join(tmpDir, "linked scripts");
+  fs.symlinkSync(path.dirname(SCRIPT), linkedScripts, process.platform === "win32" ? "junction" : "dir");
+  try {
+    const linkedScript = path.join(linkedScripts, path.basename(SCRIPT));
+    const { stdout } = await execFileAsync(process.execPath, [linkedScript, "platforms"], {
+      env: buildIsolatedEnv(envBase),
+    });
+    assert.ok(stdout.trim(), "CLI invoked through a directory link exited silently");
+    const result = JSON.parse(stdout);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.platforms, PLATFORMS);
+  } finally {
+    fs.unlinkSync(linkedScripts);
+  }
+  console.log("PASS Test 41: CLI returns JSON through a directory junction or symlink");
+
+  // Test 42: Hold one failure until the pool has refilled to force out-of-order replies.
+  const poolAccounts = Array.from({ length: 13 }, (_, i) => ({ id: `pool_${i}`, current: i === 0 }));
+  const poolIds = poolAccounts.map((a) => a.id);
+  const failedIds = ["pool_1", "pool_4"];
+  const poolQuotas = Object.fromEntries(poolIds.map((id, i) => {
+    if (failedIds.includes(id)) return [id, new Error(`${id} Bearer syntheticSecret12345`)];
+    const quota = buildSampleQuotaForPlatform("codex", "healthy", now);
+    quota.data.hourly.remainingPercent = i;
+    return [id, quota];
+  }));
+  const requests = [];
+  const completed = [];
+  const firstSix = Promise.withResolvers();
+  const refill = Promise.withResolvers();
+  let inFlight = 0;
+  let peak = 0;
+  scenario = {
+    accounts: poolAccounts,
+    quotas: poolQuotas,
+    async onCommand(cmd) {
+      if (cmd.operation !== "quota") return;
+      requests.push(cmd);
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      if (requests.length === 6) firstSix.resolve();
+      if (cmd.accountId === "pool_6") refill.resolve();
+      await firstSix.promise;
+      if (cmd.accountId === "pool_1") await refill.promise;
+      await delay(20);
+      completed.push(cmd.accountId);
+      inFlight--;
+    },
+  };
+  const poolArgs = ["status", "--platform", "codex", "--refresh", "--max-chars", "100000", "--timeout-ms", "3000"];
+  const parallel = await runCli(poolArgs, envBase);
+  assert.equal(parallel.code, 0);
+  assert.equal(peak, 6);
+  assert.deepEqual(completed.filter((id) => failedIds.includes(id)), ["pool_4", "pool_1"]);
+  assert.ok(requests.every((cmd) => cmd.refresh === true));
+  assert.deepEqual(requests.map((cmd) => cmd.accountId).sort(), [...poolIds].sort());
+  assert.doesNotMatch(parallel.raw, /syntheticSecret/);
+  assert.deepEqual(parallel.json.accounts.map((a) => a.id), poolIds);
+  assert.deepEqual(parallel.json.quotaErrors, failedIds.map((accountId) => ({
+    accountId, error: `mock_error: ${accountId} Bearer [REDACTED]`,
+  })));
+  for (const [index, row] of parallel.json.accounts.entries()) {
+    const failed = failedIds.includes(row.id);
+    assert.equal(row.quotaStatus, failed ? "failed" : "available");
+    assert.equal(row.primaryRemainingPercent, failed ? null : index);
+    assert.equal(row.usable, !failed && !row.current);
+  }
+  assert.equal(parallel.json.currentAccount.includedQuotaExhausted, true);
+  console.log("PASS Test 42: Six concurrent quota requests preserve list and error order and isolate failures");
+
+  // Test 43: A loopback service accepting only one connection must still return the full pool.
+  const previousMax = server.maxConnections;
+  server.maxConnections = 1;
+  commandTrace = [];
+  scenario = { accounts: poolAccounts, quotas: poolQuotas };
+  try {
+    const single = await runCli(poolArgs, envBase);
+    assert.equal(single.code, 0);
+    assert.deepEqual(single.json.accounts.map((a) => a.id), poolIds);
+    assert.deepEqual(single.json.quotaErrors, parallel.json.quotaErrors);
+    assert.deepEqual(single.json.accounts.map((a) => a.usable), parallel.json.accounts.map((a) => a.usable));
+    assert.deepEqual(commandTrace.sort(), ["list:codex", ...poolIds.map((id) => `quota:${id}`)].sort());
+  } finally {
+    server.maxConnections = previousMax;
+  }
+  console.log("PASS Test 43: Quota refresh supports a single-connection server");
+}
+
+async function testSwitchRefresh() {
+  // A CLI-only platform and an idle synthetic pool exercise the real switch path without a desktop.
+  const now = Math.floor(Date.now() / 1000);
+  const quota = (remainingPercent, resetAt = now + 3600) => ({
+    status: "available", updatedAt: now, data: { remainingPercent, resetAt },
+  });
+  async function runSwitch(quotas, liveQuotas, args = []) {
+    const ids = Object.keys(quotas);
+    const commands = [];
+    scenario = {
+      accounts: ids.map((id) => ({ id, current: id === "current" })),
+      quotas,
+      liveQuotas,
+      onCommand: (cmd) => commands.push(cmd),
+    };
+    const result = await runCli([
+      "switch", "--platform", "grok", "--ignore-running", "--no-restart-instances",
+      "--max-chars", "100000", ...args, ...(args.includes("--dry-run") ? [] : ["--allow-switch"]),
+    ], envBase);
+    const cached = commands.slice(1, 1 + ids.length);
+    assert.equal(commands[0]?.operation, "list", result.json?.reason);
+    assert.ok(cached.every((cmd) => cmd.operation === "quota" && cmd.refresh === false));
+    assert.deepEqual(cached.map((cmd) => cmd.accountId).sort(), [...ids].sort());
+    const live = commands.slice(1 + ids.length);
+    if (result.json?.switched) {
+      const write = live.pop();
+      assert.equal(write.operation, "switch");
+      assert.equal(write.accountId, result.json.targetAccount.id);
+      assert.ok(live.some((cmd) => cmd.accountId === write.accountId), "target must have a live response");
+    }
+    assert.equal(live.pop()?.operation, "list", "recheck switch activity before deciding or writing");
+    assert.ok(live.every((cmd) => cmd.operation === "quota" && cmd.refresh === true));
+    const refreshed = live.map((cmd) => cmd.accountId).sort();
+    assert.equal(new Set(refreshed).size, refreshed.length, "no duplicate live query");
+    return { ...result, refreshed };
+  }
+
+  // Test 44: The top two cached candidates and the source suffice for a normal switch.
+  const pool = { current: quota(0), low: quota(20), first: quota(98), second: quota(90), third: quota(80) };
+  for (let i = 0; i < 8; i++) pool[`spent_${i}`] = quota(0);
+  const most = ["--strategy", "most-remaining"];
+  const previousMax = server.maxConnections;
+  try {
+    for (const limit of [previousMax, 1]) {
+      server.maxConnections = limit;
+      const fast = await runSwitch(pool, { first: quota(94) }, most);
+      assert.equal(fast.code, 0);
+      assert.equal(fast.json.switched, true);
+      assert.equal(fast.json.targetAccount.id, "first");
+      assert.equal(fast.json.targetAccount.primaryRemainingPercent, 94);
+      assert.deepEqual(fast.refreshed, ["current", "first", "second"]);
+    }
+  } finally {
+    server.maxConnections = previousMax;
+  }
+  console.log("PASS Test 44: Switch verifies only 3 of 13 accounts when the top candidate holds");
+
+  // Test 45: Re-rank after every batch, including when both leaders fail or a live leader slips.
+  const creditOnly = buildSampleQuotaForPlatform("grok", "credit_only", now);
+  for (const first of [quota(0), quota(45), new Error("live query failed"), creditOnly]) {
+    const fallback = await runSwitch(pool, { first, second: quota(0), third: quota(76) }, most);
+    assert.equal(fallback.code, 0);
+    assert.equal(fallback.json.targetAccount.id, "third");
+    assert.ok(fallback.refreshed.includes("third"));
+    assert.ok(!fallback.refreshed.includes("spent_0"));
+  }
+  console.log("PASS Test 45: Inflated, demoted and failed leaders yield to verified challengers");
+
+  // Test 46: A reset, incomplete recovery evidence or a bad cache can hide a better account.
+  const uncertain = {
+    current: quota(0), due: quota(0, now - 1), missing: quota(0, null), broken: new Error("cache error"),
+    stale: { ...quota(10), status: "stale" }, healthy: quota(95, now + 500), later: quota(0),
+  };
+  for (const strategy of ["nearest-deadline", "earliest-reset"]) {
+    const reset = await runSwitch(uncertain, {
+      due: quota(100, now + 100), missing: quota(0), broken: quota(0), stale: quota(0),
+    }, ["--strategy", strategy, "--dry-run"]);
+    assert.equal(reset.code, 0);
+    assert.equal(reset.json.wouldSwitchTo.id, "due");
+    assert.equal(reset.json.wouldSwitchTo.primaryRemainingPercent, 100);
+    assert.deepEqual(reset.refreshed, ["broken", "current", "due", "missing", "stale"]);
+  }
+  console.log("PASS Test 46: Due resets, missing reset times, stale and failed caches are rechecked");
+
+  // Test 47: Never report exhaustion from cached zeroes. Use live diagnostics in original order.
+  const zeroes = { current: quota(0), a: quota(0), b: quota(0), c: quota(0) };
+  const exhausted = await runSwitch(zeroes, { b: quota(0, now + 120) });
+  assert.equal(exhausted.code, 2);
+  assert.equal(exhausted.json.reason, "no_usable_accounts");
+  assert.equal(exhausted.json.nextEarliestResetAt, now + 120);
+  assert.deepEqual(exhausted.refreshed, Object.keys(zeroes).sort());
+  const repaired = await runSwitch({ ...zeroes, a: new Error("cache unavailable") }, { a: quota(0) });
+  assert.equal(repaired.json.reason, "no_usable_accounts");
+  assert.equal(repaired.json.quotaErrors, undefined);
+  assert.ok(repaired.json.accounts.every((row) => !row.quotaError));
+  const recovered = await runSwitch(zeroes, { c: quota(60) });
+  assert.equal(recovered.json.targetAccount.id, "c");
+  const early = await runSwitch(zeroes, { a: quota(60) });
+  assert.equal(early.json.targetAccount.id, "a");
+  assert.ok(!early.refreshed.includes("c"));
+  const unverified = await runSwitch(zeroes, { a: new Error("offline"), c: new Error("offline") });
+  assert.equal(unverified.json.reason, "quota_status_unverified");
+  assert.deepEqual(unverified.json.quotaErrors.map((e) => e.accountId), ["a", "c"]);
+  const excluded = await runSwitch(zeroes, { b: quota(80) }, ["--exclude-account", "b"]);
+  assert.equal(excluded.json.reason, "no_eligible_candidates");
+  console.log("PASS Test 47: Full live fallback distinguishes exhaustion, recovery, errors and exclusions");
+
+  // Test 48: Explicit targets and external switches must use live identity rows, never the cache.
+  const explicit = await runSwitch(uncertain, { healthy: quota(0) }, ["--from-account-id", "later", "--to", "healthy"]);
+  assert.equal(explicit.json.reason, "external_switch_detected");
+  assert.deepEqual(explicit.refreshed, ["current", "healthy", "later"]);
+  const invalid = await runSwitch(uncertain, { healthy: quota(0) }, ["--to", "healthy"]);
+  assert.equal(invalid.json.reason, "explicit_target_unusable");
+  assert.deepEqual(invalid.refreshed, ["current", "healthy"]);
+  const external = await runSwitch(pool, { current: quota(70) }, ["--from-account-id", "spent_0"]);
+  assert.equal(external.json.reason, "already_switched_externally");
+  assert.deepEqual(external.refreshed, ["current", "spent_0"]);
+  const restored = await runSwitch(pool, { current: quota(75) });
+  assert.equal(restored.json.reason, "current_account_still_usable");
+  assert.deepEqual(restored.refreshed, ["current"]);
+  const forced = await runSwitch(pool, { current: quota(100), spent_0: quota(100) }, [
+    ...most, "--from-account-id", "spent_0", "--current-exhausted",
+  ]);
+  assert.equal(forced.json.reason, "already_switched_externally");
+  assert.deepEqual(forced.refreshed, ["current", "spent_0"]);
+  const replaced = await runSwitch(pool, { current: creditOnly, spent_0: quota(100) }, [
+    ...most, "--from-account-id", "spent_0", "--current-exhausted",
+  ]);
+  assert.equal(replaced.json.reason, "external_switch_detected");
+  assert.equal(replaced.json.switched, false);
+  assert.equal(replaced.json.currentAccount.creditOnly, true);
+  console.log("PASS Test 48: Explicit and external decisions verify current, source and target only");
+}
+
+async function testSwitchGuards() {
+  const quota = (remainingPercent, resetAt = Math.floor(Date.now() / 1000) + 3600) => ({
+    status: "available", data: { remainingPercent, resetAt },
+  });
+  const run = (...args) => runCli([
+    "switch", "--platform", "grok", "--ignore-running", "--no-restart-instances",
+    "--allow-switch", "--timeout-ms", "5000", "--max-chars", "100000", ...args,
+  ], envBase);
+  const status = ["status", "--platform", "grok"];
+  const lock = path.join(cockpitHome, ".cockpit_switch_grok.lock");
+  const reset = () => {
+    commandTrace = [];
+    scenario = {
+      accounts: [{ id: "a", current: true }, { id: "b" }, { id: "c" }],
+      quotas: { a: quota(0), b: quota(90), c: quota(50) },
+    };
+  };
+  const assertObserved = (result, reason, id) => {
+    assert.equal(result.code, reason === "already_switched_externally" ? 0 : 1, result.stderr);
+    assert.equal(result.json.reason, reason);
+    assert.equal(result.json.switched, false);
+    assert.equal(result.json.currentAccount.id, id);
+    assert.ok(result.json.switchDetected.signals.length);
+    assert.ok(result.json.desktopInstances);
+    assert.ok(!commandTrace.some((cmd) => cmd.startsWith("switch:")));
+    assert.ok(!fs.existsSync(lock));
+  };
+
+  // Test 49: Unique workspace/email source proof works without a Cockpit ID or current marker.
+  for (const source of [["--from-workspace-id", "WS-A"], ["--from-email", "a@example.com"]]) {
+    reset();
+    scenario.accounts[0] = { id: "a", workspaceAccountId: "ws-a", email: "a@example.com" };
+    scenario.quotas.a = quota(100);
+    const args = [...source, "--current-exhausted", "--strategy", "most-remaining"];
+    const automatic = await run(...args);
+    assert.equal(automatic.json.targetAccount.id, "b");
+    const explicit = await run(...args, "--to", "a");
+    assert.equal(explicit.json.reason, "explicit_target_unusable");
+    assert.equal(explicit.json.targetAccount.usable, false);
+    scenario.quotas.a = buildSampleQuotaForPlatform("grok", "credit_only", now);
+    const forced = await run(...args, "--to", "a", "--force-current");
+    assert.equal(forced.json.reason, "explicit_target_unusable");
+    assert.ok(!commandTrace.includes("switch:a"));
+  }
+  assert.equal(detectExternalSwitch({ fromEmail: "same@example.com" }, {
+    rows: ["a", "b"].map((id) => ({ id, email: "same@example.com" })),
+  }).fromRowId, null);
+  for (const summaryStale of [true, false]) {
+    const hint = buildCompactSyncHint({
+      platform: "codex", reason: "switched_but_instance_restart_failed", targetAccount: { summaryStale },
+    }, false);
+    assert.match(hint, /do NOT re-switch.*verify live identity and quota.*resume/i);
+  }
+  console.log("PASS Test 49: Inferred sources excluded on both paths and compact exit-4 hints aligned");
+
+  // Test 50: A server may retain the only slot for longer than 100 ms after each response.
+  reset();
+  const previousMax = server.maxConnections;
+  try {
+    transport.closeDelay = 230;
+    server.maxConnections = 1;
+    const slow = await runCli([...status, "--refresh"], envBase);
+    assert.equal(slow.code, 0);
+    assert.equal(slow.json.quotaErrors, undefined);
+    assert.equal(slow.json.accounts.length, 3);
+    assert.equal(slow.json.accounts[1].primaryRemainingPercent, 90);
+  } finally {
+    server.maxConnections = previousMax;
+    delete transport.closeDelay;
+  }
+  console.log("PASS Test 50: Single-slot refresh tolerates a 230 ms close delay");
+
+  // Test 51: Refuse after upgrade, retry reads, and never replay a dispatched switch.
+  reset();
+  try {
+    let rejectFirstList = true;
+    transport.rejections = 0;
+    transport.singleSlot = true;
+    transport.rejectRead = (cmd) => {
+      if (cmd.operation !== "list" || !rejectFirstList) return false;
+      rejectFirstList = false;
+      return true;
+    };
+    scenario.onCommand = async (cmd) => { if (cmd.operation === "quota") await delay(35); };
+    const busy = await runCli([...status, "--refresh"], envBase);
+    assert.equal(busy.code, 0);
+    assert.ok(transport.rejections >= 2);
+    assert.equal(busy.json.quotaErrors, undefined);
+    assert.equal(busy.json.accounts[1].primaryRemainingPercent, 90);
+    transport.rejectWrite = true;
+    const rejected = await run("--to", "b");
+    assert.equal(rejected.json.reason, "switch_receipt_unconfirmed");
+    assert.equal(commandTrace.filter((cmd) => cmd === "switch:b").length, 1);
+    assert.ok(!fs.existsSync(lock));
+  } finally {
+    for (const key of Object.keys(transport)) delete transport[key];
+  }
+  console.log("PASS Test 51: 1013 reads recover and an unconfirmed write is never replayed");
+
+  // Test 52: Cross a real second boundary during cache collection or the leading live batch.
+  for (const phase of ["cache", "live"]) {
+    reset();
+    let resetAt;
+    scenario.onCommand = async (cmd) => {
+      if (cmd.operation === "list" && !resetAt) {
+        resetAt = Math.floor(Date.now() / 1000) + 2;
+        scenario.quotas.c = quota(0, resetAt);
+      }
+      if (cmd.accountId === "b" && cmd.refresh === (phase === "live")) {
+        await delay(Math.max(0, resetAt * 1000 - Date.now() + 25));
+      }
+    };
+    scenario.liveQuotas = { c: quota(100) };
+    const due = await run("--strategy", "most-remaining");
+    assert.equal(due.json.targetAccount.id, "c");
+    assert.equal(commandTrace.filter((cmd) => cmd === "quota:c").length, 2);
+  }
+  console.log("PASS Test 52: Newly due zeroes are refreshed after the cache and before early selection");
+
+  // Test 53: Read-start timestamps, second precision, List variants, and same-ID round trips.
+  reset();
+  const observed = Math.floor(Date.now() / 1000) - 10;
+  const baseline = observed * 1000 + 600;
+  const iso = new Date(baseline).toISOString();
+  scenario.accounts[0].last_used = observed;
+  const snapshot = await runCli(status, envBase);
+  assert.ok(Date.parse(snapshot.json.observedAtIso));
+  assert.equal(Date.parse(snapshot.json.latestSwitchAtIso), observed * 1000);
+  const sameSecond = await run("--observed-at", iso);
+  assert.equal(sameSecond.json.switched, true);
+  reset();
+  scenario.accounts[0].last_used = observed + 1;
+  const compact = await runCli([...status, "--max-chars", "512"], envBase);
+  assert.ok(compact.stdout.length <= 512);
+  assert.ok(Date.parse(compact.json.observedAtIso));
+  assert.equal(Date.parse(compact.json.latestSwitchAtIso), (observed + 1) * 1000);
+  const preview = await runCli([
+    "switch", "--platform", "grok", "--ignore-running", "--observed-at", iso,
+    "--dry-run", "--max-chars", "512", "--public-safe",
+  ], envBase);
+  assert.equal(preview.json.reason, "external_switch_detected");
+  assert.ok(preview.stdout.length <= 512);
+  assert.ok(preview.json.switchDetected.signals.includes("list.last_used"));
+  for (const [field, stamp, arg] of [
+    ["last_used", observed + 1, String(observed)],
+    ["lastUsed", baseline + 1, String(baseline)],
+    ["switchedAt", new Date(baseline + 10).toISOString(), iso],
+  ]) {
+    reset();
+    scenario.accounts[1][field] = stamp;
+    scenario.liveQuotas = { a: quota(0) };
+    scenario.quotas.a = quota(99);
+    const seen = await run("--observed-at", arg, "--to", "c");
+    assertObserved(seen, "external_switch_detected", "a");
+    assert.equal(seen.json.currentAccount.primaryRemainingPercent, 0);
+    assert.ok(seen.json.switchDetected.signals.includes("list." + field));
+    assert.equal(commandTrace.filter((cmd) => cmd === "quota:a").length, 2);
+  }
+  const invalid = await run("--observed-at", "not-an-instant");
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.stderr, /--observed-at/);
+  console.log("PASS Test 53: Read timestamps, same-second precision and all List timestamp forms");
+
+  // Test 54: Platform SQLite and scoped history detect A -> B -> A even with an unchanged current_id.
+  reset();
+  const dbPath = path.join(cockpitHome, "grok_accounts.sqlite");
+  const historyPath = path.join(cockpitHome, "switch_history.sqlite");
+  const db = new DatabaseSync(dbPath);
+  const history = new DatabaseSync(historyPath);
+  try {
+    db.exec("CREATE TABLE summaries (account_id TEXT, last_used INTEGER); CREATE TABLE account_index_state (singleton INTEGER, state TEXT)");
+    db.prepare("INSERT INTO account_index_state VALUES (1, ?)").run(JSON.stringify({ current_id: "a" }));
+    db.prepare("INSERT INTO summaries VALUES ('a', ?), ('b', ?)").run(observed + 2, observed + 1);
+    history.exec("CREATE TABLE history(scope TEXT, timestamp INTEGER)");
+    const addHistory = history.prepare("INSERT INTO history VALUES (?, ?)");
+    addHistory.run("codex", baseline + 5000);
+    const drain = await runCli(["drain-check", "--platform", "grok"], envBase);
+    assert.ok(Date.parse(drain.json.observedAtIso));
+    assert.equal(Date.parse(drain.json.latestSwitchAtIso), (observed + 2) * 1000);
+    const roundTrip = await run("--observed-at", iso, "--from-account-id", "a", "--current-exhausted");
+    assertObserved(roundTrip, "external_switch_detected", "a");
+    assert.deepEqual(roundTrip.json.switchDetected.signals, ["summaries.last_used"]);
+    db.prepare("UPDATE summaries SET last_used = ?").run(observed);
+    scenario.liveQuotas = { a: quota(77) };
+    for (const when of [observed + 1, baseline + 2]) {
+      history.exec("DELETE FROM history WHERE scope = 'grok'");
+      addHistory.run("grok", when);
+      const changed = await run("--observed-at", iso, "--to", "b");
+      assertObserved(changed, "already_switched_externally", "a");
+      assert.deepEqual(changed.json.switchDetected.signals, ["history.timestamp"]);
+      assert.equal(changed.json.currentAccount.primaryRemainingPercent, 77);
+      assert.ok(changed.json.postSwitchSyncHint);
+    }
+  } finally {
+    history.close();
+    db.close();
+    fs.unlinkSync(historyPath);
+    fs.unlinkSync(dbPath);
+  }
+  console.log("PASS Test 54: SQLite last_used, scoped history seconds/milliseconds, and A -> B -> A");
+
+  // Test 55: Run the actual read-only Codex observation layer without touching the caller-host gate.
+  const previousHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  try {
+    reset();
+    const client = { cockpitDir: cockpitHome, wsPort: port, authToken: "test-tok" };
+    const opts = {
+      platform: "codex", subcommand: "switch", observedAtMs: baseline,
+      strategy: "nearest-deadline", timeoutMs: 3000, fromWorkspaceId: "ws-a",
+    };
+    scenario.accounts = [
+      { id: "a", current: true, email: "same@example.com", workspaceAccountId: "ws-a" },
+      { id: "b", email: "same@example.com", workspaceAccountId: "ws-b" },
+    ];
+    scenario.quotas = {
+      a: buildSampleQuotaForPlatform("codex", "exhausted", now),
+      b: buildSampleQuotaForPlatform("codex", "healthy", now),
+    };
+    const identity = { email: "same@example.com", planType: "team", userId: "test-user", workspaceAccountId: "ws-a" };
+    writeLocalCodexAuth(codexHome, identity);
+    const authPath = path.join(codexHome, "auth.json");
+    fs.utimesSync(authPath, observed + 1, observed + 1);
+    const statusResult = await runCli(["status", "--platform", "codex", "--public-safe"], envBase);
+    assert.equal(Date.parse(statusResult.json.latestSwitchAtIso), (observed + 1) * 1000);
+    assert.doesNotMatch(statusResult.raw, /same@example\.com|ws-a|test-user/);
+    commandTrace = [];
+    const start = readPlatformSwitchActivity(cockpitHome, "codex");
+    const snap = await loadPlatformStatus(client, opts);
+    const observedAuth = await observeSwitch(client, opts, start, snap, {});
+    assert.equal(observedAuth.reason, "external_switch_detected");
+    assert.ok(observedAuth.switchDetected.signals.includes("auth.mtimeMs"));
+    assert.equal(observedAuth.currentAccount.id, "a");
+    writeLocalCodexAuth(codexHome, { ...identity, workspaceAccountId: "ws-b" });
+    const moved = await observeSwitch(client, opts, start, snap, {});
+    assert.equal(moved.reason, "already_switched_externally");
+    assert.equal(moved.currentAccount.id, "b");
+    assert.equal(moved.currentAccount.primaryRemainingPercent, 80);
+    assert.equal(moved.localClientIdentity.workspaceAccountId, "ws-b");
+    assert.ok(moved.switchDetected.signals.includes("client_identity"));
+    assert.equal(commandTrace.filter((cmd) => cmd === "quota:b").length, 2);
+    clearLocalCodexAuth(codexHome);
+    const missing = await observeSwitch(client, opts, start, snap, {});
+    assert.equal(missing.reason, "external_identity_mismatch");
+    assert.equal(missing.currentAccount.id, "a");
+    assert.equal(missing.switched, false);
+  } finally {
+    clearLocalCodexAuth(codexHome);
+    if (previousHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousHome;
+  }
+  console.log("PASS Test 55: Codex auth mtime, positive workspace change and identity loss stop writes");
+
+  // Test 56: Two CLI processes see the same pool, but only the lock winner can dispatch a write.
+  reset();
+  const bothReady = Promise.withResolvers();
+  const releaseBarrier = setTimeout(bothReady.resolve, 3500);
+  let readers = 0;
+  let writes = 0;
+  let lockedDuringWrite = false;
+  scenario.onCommand = async (cmd) => {
+    if (cmd.operation === "quota" && cmd.accountId === "a" && cmd.refresh) {
+      if (++readers === 2) bothReady.resolve();
+      await bothReady.promise;
+    }
+    if (cmd.operation === "switch") {
+      writes++;
+      lockedDuringWrite = fs.existsSync(lock);
+      await delay(250);
+      scenario.accounts[0].current = false;
+      scenario.accounts[1].current = true;
+    }
+  };
+  try {
+    const results = await Promise.all([run("--to", "b"), run("--to", "b")]);
+    assert.equal(readers, 2);
+    assert.equal(writes, 1);
+    assert.ok(lockedDuringWrite);
+    assert.equal(results.filter((r) => r.json?.switched).length, 1);
+    const follower = results.find((r) => r.json?.switched === false);
+    assert.equal(follower.code, 0);
+    assert.equal(follower.json.reason, "already_switched_externally");
+    assert.equal(follower.json.currentAccount.id, "b");
+    assert.ok(follower.json.switchDetected.signals.includes("list.current"));
+    assert.ok(!fs.existsSync(lock));
+  } finally {
+    clearTimeout(releaseBarrier);
+  }
+  console.log("PASS Test 56: Concurrent switch processes issue exactly one write and return the new account");
+
+  // Test 57: Recheck under the lock even when the index changes without updating List.
+  reset();
+  const index = new DatabaseSync(dbPath);
+  try {
+    index.exec("CREATE TABLE account_index_state (singleton INTEGER, state TEXT)");
+    index.prepare("INSERT INTO account_index_state VALUES (1, ?)").run(JSON.stringify({ current_id: "a" }));
+    scenario.onCommand = (cmd) => {
+      if (cmd.operation === "quota" && cmd.refresh && cmd.accountId === "b") {
+        index.prepare("UPDATE account_index_state SET state = ?").run(JSON.stringify({ current_id: "c" }));
+      }
+    };
+    scenario.liveQuotas = { c: quota(0) };
+    const changed = await run("--to", "b");
+    assertObserved(changed, "external_switch_detected", "c");
+    assert.equal(changed.json.currentAccount.primaryRemainingPercent, 0);
+    assert.ok(changed.json.switchDetected.signals.includes("current_id"));
+    assert.equal(commandTrace.filter((cmd) => cmd === "quota:c").length, 2);
+  } finally {
+    index.close();
+    fs.unlinkSync(dbPath);
+  }
+  for (const owner of [{ pid: 2147483647, createdAtMs: Date.now() }, { pid: process.pid, createdAtMs: Date.now() - 3600000 }]) {
+    reset();
+    fs.writeFileSync(lock, JSON.stringify(owner), { flag: "wx" });
+    const recovered = await run("--to", "b");
+    assert.equal(recovered.json.switched, true);
+    assert.ok(!fs.existsSync(lock));
+  }
+  console.log("PASS Test 57: Index-only change, newly active live refresh, dead and expired lock cleanup");
+
+  // Test 58: Same-second history round-trip re-queries live quota, lock-only contention pauses, and lock errors hide paths
+  reset();
+  const hdb = new DatabaseSync(historyPath);
+  try {
+    const sameSec = Math.floor(Date.now() / 1000) - 5;
+    hdb.exec("CREATE TABLE history (sequence INTEGER PRIMARY KEY, scope TEXT NOT NULL, timestamp INTEGER NOT NULL)");
+    hdb.prepare("INSERT INTO history (sequence, scope, timestamp) VALUES (1, 'grok', ?)").run(sameSec);
+    scenario.quotas = { a: quota(80), b: quota(90), c: quota(80) };
+    scenario.liveQuotas = { a: quota(80), b: quota(90), c: quota(80) };
+    let liveARefreshes = 0;
+    scenario.onCommand = (cmd) => {
+      if (cmd.operation === "quota" && cmd.refresh && cmd.accountId === "a") {
+        liveARefreshes++;
+        if (liveARefreshes === 1) {
+          // Simulate a same-second A->B->A switch history append right after initial live read of A, after which A is now 0%
+          hdb.prepare("INSERT INTO history (sequence, scope, timestamp) VALUES (2, 'grok', ?)").run(sameSec);
+          hdb.prepare("INSERT INTO history (sequence, scope, timestamp) VALUES (3, 'grok', ?)").run(sameSec);
+          scenario.liveQuotas.a = quota(0);
+        }
+      }
+    };
+    const r1 = await run("--force-current", "--to", "b");
+    assertObserved(r1, "external_switch_detected", "a");
+    assert.ok(r1.json.switchDetected.signals.includes("history.sequence"));
+    assert.equal(r1.json.currentAccount.usable, false);
+    assert.ok(liveARefreshes >= 2, "must re-query active account after post-snapshot switch signal");
+  } finally {
+    hdb.close();
+    fs.rmSync(historyPath, { force: true });
+  }
+
+  // Lock contention alone (holder releases lock without changing accounts) MUST pause with external_switch_detected (exit 1)
+  reset();
+  scenario.quotas = { a: quota(80), b: quota(90), c: quota(80) };
+  scenario.liveQuotas = { a: quota(80), b: quota(90), c: quota(80) };
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), token: "other" }), { flag: "wx" });
+  const releaseContend = setTimeout(() => { try { fs.unlinkSync(lock); } catch {} }, 180);
+  try {
+    const r2 = await run("--force-current", "--to", "b");
+    assertObserved(r2, "external_switch_detected", "a");
+    assert.deepEqual(r2.json.switchDetected.signals, ["platform_lock"]);
+  } finally {
+    clearTimeout(releaseContend);
+    fs.rmSync(lock, { force: true });
+  }
+
+  // Lock error in a non-home directory must never leak directory path in default or --public-safe stderr
+  {
+    const secretDir = fs.mkdtempSync(path.join(tmpDir, "secret-lock-dir-xyz-"));
+    const secretSrv = path.join(secretDir, "server.json");
+    fs.writeFileSync(secretSrv, JSON.stringify({ automation_version: 1, ws_port: server.address().port, auth_token: "test-token" }));
+    fs.mkdirSync(path.join(secretDir, ".cockpit_switch_grok.lock"));
+    const envSecret = { ...envBase, COCKPIT_TOOLS_HOME: secretDir, COCKPIT_SERVER_JSON: secretSrv };
+    reset();
+    for (const extra of [[], ["--public-safe"]]) {
+      const r3 = await runCli(
+        ["switch", "--platform", "grok", "--ignore-running", "--force-current", "--to", "b", "--allow-switch", ...extra],
+        envSecret,
+      );
+      assert.equal(r3.code, 1);
+      assert.ok(!r3.stderr.includes("secret-lock-dir-xyz"), "lock error stderr must never leak directory path");
+    }
+  }
+  console.log("PASS Test 58: Same-second history re-queries live quota, lock-only contention pauses, and lock errors hide paths");
+}
+
+try {
+  const transportOnly = process.argv.includes("--transport-only");
+  if (!transportOnly) await testCreditGuards();
+  await testCliTransport();
+  await testSwitchRefresh();
+  await testSwitchGuards();
+  console.log(transportOnly ? "\nAll 18 targeted tests passed." : "\nAll 58 regression tests passed.");
 } finally {
   for (const dir of denyDirsToRestore) {
     try {
