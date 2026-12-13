@@ -1,5 +1,7 @@
 # cockpit-account-switcher
 
+**简体中文** | [English](README.en.md)
+
 基于 `Cockpit-Tools` 本地回环 WebSocket 自动化协议的 Agent Skill 与零依赖 Node.js CLI，用于在用户已授权自动轮换的前提下，于多账号套餐周期额度归零时完成活跃会话排空核查、单步账号切换、运行中桌面客户端按原态重启、认证重载与未完成任务恢复，同时严格隔离非套餐 `Credit`（付费、AI、超额余额与重置卡）。
 
 > [!IMPORTANT]
