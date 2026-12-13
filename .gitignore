@@ -12,3 +12,15 @@ npm-debug.log*
 *.log
 tmp/
 .staging/
+
+# Local credentials, runtime state & session logs
+.env
+.env.local
+.env.*.local
+auth.json
+server.json
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+rollout-*.jsonl

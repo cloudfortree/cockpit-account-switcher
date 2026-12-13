@@ -1,69 +1,87 @@
 # cockpit-account-switcher
 
-基于 `Cockpit-Tools` 本地回环 WebSocket 自动化协议的 Agent Skill，用于在多账号套餐周期额度归零时自动完成活跃会话排空核查、单步账号切换、运行中桌面客户端按原态重启、长驻服务重连与未完成任务恢复，同时严格隔离非套餐 `Credit`（付费、AI、超额余额与重置卡）。
+基于 `Cockpit-Tools` 本地回环 WebSocket 自动化协议的 Agent Skill 与零依赖 Node.js CLI，用于在用户已授权自动轮换的前提下，于多账号套餐周期额度归零时完成活跃会话排空核查、单步账号切换、运行中桌面客户端按原态重启、认证重载与未完成任务恢复，同时严格隔离非套餐 `Credit`（付费、AI、超额余额与重置卡）。
 
 > [!IMPORTANT]
-> **当前实机验证范围说明**：目前**仅对 `codex` 完成了实机端到端切号流程验证**（涵盖 `Cockpit-Tools` 本地 WebSocket 切换、桌面端重启、`codex-app` MCP 重连与任务恢复）。其余 22 个内置平台（如 `antigravity`、`antigravity_ide`、`claude_manager`、`cursor`、`windsurf`、`github-copilot` 等）及动态透传平台当前仅依据 Cockpit-Tools 公开协议结构实现，并通过了隔离模拟回归，**尚未在真实客户端上完成实机切号验证**。在非 Codex 平台首次实机使用前，请先运行只读 `status --refresh` 与 `switch --dry-run` 核对真实载荷字段与桌面重启行为。
+> **验证范围说明**
+>
+> 根据维护者的实机验证记录，目前**仅 `codex` 完成过真实环境下的端到端切号流程验证**（涵盖 `Cockpit-Tools` 本地 WebSocket 切换、桌面客户端重启，以及在具备兼容桥接能力的宿主中完成服务重连与任务恢复）。
+>
+> 脚本内置 23 个平台标识符并支持符合自动化协议的动态平台；仓库内 [tests/test_credit_guards.mjs](tests/test_credit_guards.mjs) 提供了覆盖全部 23 个内置平台与动态平台的隔离配额/门禁模拟回归，但**尚未完成非 Codex 各平台真实客户端的实机切号验证**。
+>
+> 首次使用未经实机验证的平台时，建议先核对客户端身份、额度与会话状态，并运行 `status --refresh`、`instances` 与 `switch --dry-run` 确认预期行为（注：`--refresh` 与 `--dry-run` 仍会向本地 Cockpit-Tools 请求实时配额刷新，但不会发出 `switch` 切号指令；预览结果不代表实际写盘与桌面重启已验证成功）。
 
 ## 目录结构
 
 | 路径 | 说明 |
 | :--- | :--- |
-| [SKILL.md](SKILL.md) | Agent Skill 入口与自动切号决策流程 |
-| [references/protocol-and-quotas.md](references/protocol-and-quotas.md) | Cockpit 本地 WebSocket 协议、多平台限额结构、Credit 隔离规则与脚本退出码契约 |
-| [references/drain-and-recovery.md](references/drain-and-recovery.md) | 活跃会话排空门禁、切号前双重核验、选号策略、桌面重启与长驻服务六态恢复 |
-| [scripts/cockpit_switch.mjs](scripts/cockpit_switch.mjs) | 零第三方依赖 Node.js CLI（支持 `platforms` / `status` / `instances` / `drain-check` / `switch`） |
-| [tests/test_credit_guards.mjs](tests/test_credit_guards.mjs) | 33 项隔离端到端回归测试（使用本地回环模拟 WebSocket 与虚拟会话/身份目录） |
+| [SKILL.md](SKILL.md) | Agent Skill 入口与分层自动切号流程 |
+| [references/protocol-and-quotas.md](references/protocol-and-quotas.md) | Cockpit 本地 WebSocket 协议、多平台限额结构、Credit 隔离细则与脚本退出码契约 |
+| [references/drain-and-recovery.md](references/drain-and-recovery.md) | 活跃会话排空门禁、切号前双重核验、选号策略、桌面重启与可选桥接适配 |
+| [scripts/cockpit_switch.mjs](scripts/cockpit_switch.mjs) | 零第三方依赖 Node.js CLI（`platforms` / `status` / `instances` / `drain-check` / `switch`） |
+| [tests/test_credit_guards.mjs](tests/test_credit_guards.mjs) | 全隔离回归测试套件（含 23 平台最小矩阵、脱敏、多工作空间身份、跨平台模拟与门禁回归） |
 | [LICENSE](LICENSE) | GNU General Public License v3.0 全文 |
 
-## 核心特性
+## 运行前提与注意事项
 
-- **自动切号与人工确认清晰分界**：任一套餐内周期窗口归零且池内存在其他 `usable === true` 套餐号时，单步执行 `switch --allow-switch` 并自动衔接重连与续跑；仅在需要动用/开启非套餐 `Credit`、兑换重置卡、切入纯余额账号或已确认全池耗尽时停止派发并等待人工确认。
-- **多维安全门禁**：无条件宿主自保护（退出码 `3`）、Gate 1 与写盘前二次排空共用三态 Credit 风险评估（`armed | clear | unknown`）、多工作空间正/反向身份冲突核验、严格切号回执校验、故障/空池与全池耗尽分流、结构化控长截断（`--max-chars 512..500000`）与敏感凭据脱敏。
-- **零外部 npm 依赖**：仅使用 Node.js 原生模块（需 Node.js 22.5+，内置 `node:sqlite` 与原生 `WebSocket`/`fetch`）。
+- **Node.js 版本**：**Node.js 22.13.0+**（脚本顶层直接导入内置 `node:sqlite`，`22.13.0` 起无需实验标志；推荐 Node.js 22.13+ LTS 或 24+）。零第三方 npm 依赖。
+- **Cockpit-Tools 服务**：执行实时查询与切号需要本地运行中的 `Cockpit-Tools`（`~/.cockpit_tools/server.json`，`automation_version === 1`）。
+- **无强制 MCP 依赖**：核心 CLI 独立工作，不依赖任何私有 MCP 桥接；若宿主配备了持久化会话桥接，可按 [可选持久化桥接适配](references/drain-and-recovery.md#可选持久化桥接适配) 联动。
+- **桌面实例与隐私提示**：执行 `switch --allow-switch` 时可能关闭并重启目标平台默认桌面客户端；默认输出会脱敏常见凭据与认证头，但保留用于本地排查的账号诊断标识，**向外部分享或提交公开 Issue 时请追加 `--public-safe`** 掩码邮箱、本机路径与个人 ID。
+
+## 直接克隆并运行测试
+
+测试使用隔离的临时主目录与本地回环模拟服务器，不依赖真实 `Cockpit-Tools`、不修改真实账号凭据、不操作真实桌面客户端（需要可写临时目录与本地回环端口监听能力；注：CLI 子进程用例仍会只读查询当前宿主系统进程列表以验证宿主保护逻辑，建议在非目标宿主终端下运行）：
+
+```bash
+git clone https://github.com/cloudfortree/cockpit-account-switcher.git
+cd cockpit-account-switcher
+
+node --check scripts/cockpit_switch.mjs
+node tests/test_credit_guards.mjs
+```
 
 ## 安装为 Agent Skill
 
-本仓库根目录即为标准 Agent Skill 包，可直接克隆到宿主技能目录使用：
+本仓库根目录即为标准 Agent Skill 包，可按所用宿主克隆到对应技能目录（或任意自定义技能目录，代理按已加载 `SKILL.md` 所在目录定位 `scripts/cockpit_switch.mjs`）：
 
 ```bash
 # Antigravity 用户级技能目录
 git clone https://github.com/cloudfortree/cockpit-account-switcher.git ~/.gemini/config/skills/cockpit-account-switcher
 
-# 或 Codex / 通用 Agent Skills 目录
+# Codex / 通用 Agent Skills 目录
 git clone https://github.com/cloudfortree/cockpit-account-switcher.git ~/.agents/skills/cockpit-account-switcher
+
+# Claude Code 用户级技能目录
+git clone https://github.com/cloudfortree/cockpit-account-switcher.git ~/.claude/skills/cockpit-account-switcher
 ```
 
-## 快速命令示例
+## 快速命令示例（在仓库/技能根目录执行）
+
+| 命令 | 操作范围 |
+| :--- | :--- |
+| `node scripts/cockpit_switch.mjs platforms` | 仅输出脚本内置 23 个平台标识符（离线） |
+| `node scripts/cockpit_switch.mjs platforms --live` | 向本地 Cockpit-Tools 查询实时支持平台 |
+| `node scripts/cockpit_switch.mjs status --platform codex --refresh` | 请求本地 Cockpit-Tools 刷新并展示额度与候选排序（不发出切号） |
+| `node scripts/cockpit_switch.mjs instances --platform codex` | 探测当前系统默认桌面实例与多开隔离实例 |
+| `node scripts/cockpit_switch.mjs drain-check --platform codex` | 探测同平台活跃会话与 `drainState` |
+| `node scripts/cockpit_switch.mjs switch --platform codex --dry-run` | 刷新配额并预览切换决策与预计重启行为（不发出切号） |
 
 ```bash
-# 查看支持的平台（--live 实时查询本地 Cockpit-Tools）
-node scripts/cockpit_switch.mjs platforms --live
+# 常规单步切号（内置宿主进程树自保护、排空门禁、配额/多工作空间核验与运行中桌面重启）
+EXHAUSTED_ACCOUNT_ID="codex_example_id"
+node scripts/cockpit_switch.mjs switch --platform codex \
+  --from-account-id "$EXHAUSTED_ACCOUNT_ID" \
+  --strategy nearest-deadline --allow-switch
 
-# 只读检查 Codex 账号池周期额度、附加 Credit 风险与候选排序
-node scripts/cockpit_switch.mjs status --platform codex --refresh --strategy nearest-deadline
-
-# 只读探测活跃会话与桌面客户端运行态
-node scripts/cockpit_switch.mjs drain-check --platform codex
-node scripts/cockpit_switch.mjs instances --platform codex
-
-# 可选预览（不改写凭据）
-node scripts/cockpit_switch.mjs switch --platform codex --dry-run
-
-# 常规单步切号（内置宿主保护、排空门禁、配额/身份核验与运行中桌面重启）
-node scripts/cockpit_switch.mjs switch --platform codex --from-account-id <exhaustedId> --strategy nearest-deadline --allow-switch
-```
-
-## 运行隔离回归测试
-
-测试全程在临时目录与本地回环模拟 WebSocket 上运行，不会连接真实 Cockpit-Tools 服务、修改真实账号凭据或操作真实桌面进程：
-
-```bash
-node --check scripts/cockpit_switch.mjs
-node tests/test_credit_guards.mjs
+# 生成适合公开 Issue 排查的隐私脱敏状态快照
+node scripts/cockpit_switch.mjs status --platform codex --public-safe
 ```
 
 ## 许可证（License）
 
-- **本仓库原创代码与文档（默认）**：采用 [GNU General Public License v3.0](LICENSE)（`GPL-3.0-only`）许可协议发布。
-- **其它来源代码与外部组件**：如仓库后续引入第三方代码、外部生成产物或派生片段，其许可证均由各自原始来源决定并遵循对应上游声明；本技能在运行时通过本地协议或命令行交互的外部项目（例如 Cockpit-Tools、codex-app MCP 与各受管客户端）均属于独立软件，各自受其自身许可证约束。
+除另有明确声明外，本仓库的原创代码和文档采用 GNU General Public License v3.0（`GPL-3.0-only`）许可，详见 [LICENSE](LICENSE)。
+
+仓库中来自其他来源的代码、片段及相关资源，按照各自适用的上游许可证和版权声明处理。分发时应保留必要的上游声明，并满足相应的许可及兼容性要求。
+
+`Cockpit-Tools`、各受管平台客户端及可选 MCP 桥接服务属于独立外部项目，其使用与分发遵循各自适用的许可条款。
