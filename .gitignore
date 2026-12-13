@@ -1,0 +1,14 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Node / Temp / Logs
+node_modules/
+npm-debug.log*
+*.log
+tmp/
+.staging/
