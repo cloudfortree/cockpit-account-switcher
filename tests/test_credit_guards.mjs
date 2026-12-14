@@ -18,9 +18,11 @@ import {
   evaluatePlatformQuota,
   isCliOrDaemonProcess,
   loadPlatformStatus,
+  matchingProcessNames,
   observeSwitch,
   readPlatformSwitchActivity,
   redactSensitiveText,
+  sanitizePayloadForPublic,
   snapshotPlatformDesktopInstances,
 } from "../scripts/cockpit_switch.mjs";
 
@@ -197,9 +199,9 @@ function createMockCockpitServer(handler) {
   });
 }
 
-async function runCli(args, envExtra) {
+async function runCli(args, envExtra, nodeArgs = []) {
   try {
-    const { stdout } = await execFileAsync(process.execPath, [SCRIPT, ...args], {
+    const { stdout } = await execFileAsync(process.execPath, [...nodeArgs, SCRIPT, ...args], {
       encoding: "utf8",
       env: buildIsolatedEnv(envExtra),
       maxBuffer: 4 * 1024 * 1024,
@@ -2409,13 +2411,518 @@ async function testSwitchGuards() {
   console.log("PASS Test 58: Same-second history re-queries live quota, lock-only contention pauses, and lock errors hide paths");
 }
 
+// Exercise the real WebSocket command order and SQLite writeback. The transport
+// suite uses a CLI-only platform so it never has to bypass the Codex host guard.
+async function testQuotaIndexWrites(platform) {
+  const dbPath = path.join(cockpitHome, `${platform}_accounts.sqlite`);
+  const db = new DatabaseSync(dbPath);
+  const ids = Array.from({ length: 8 }, (_, i) => `${platform}_${i}`);
+  const old = now - 10 * 3600 - 1800;
+  const live = [];
+  try {
+    db.exec(`
+      CREATE TABLE account_index_state (singleton INTEGER PRIMARY KEY, state TEXT);
+      CREATE TABLE summaries (account_id TEXT PRIMARY KEY, last_used INTEGER, plan_type TEXT, provider_user_id TEXT);
+    `);
+    db.prepare("INSERT INTO account_index_state VALUES (1, ?)").run(JSON.stringify({ current_id: ids[0], revision: 10 }));
+    for (const id of ids) db.prepare("INSERT INTO summaries VALUES (?, ?, 'team', NULL)").run(id, old);
+    const update = db.prepare("UPDATE account_index_state SET state = json_set(state, '$.revision', json_extract(state, '$.revision') + 1)");
+    commandTrace = [];
+    scenario = {
+      accounts: ids.map((id) => ({ id, plan: "team" })),
+      quotas: Object.fromEntries(ids.map((id, i) => [id, buildSampleQuotaForPlatform(platform, i ? "healthy" : "exhausted", now)])),
+      onCommand(cmd) {
+        if (cmd.operation === "quota" && cmd.refresh === true) {
+          live.push(cmd.accountId);
+          update.run();
+        }
+      },
+    };
+    const result = await runCli([
+      "switch", "--platform", platform, "--from-account-id", ids[0], "--observed-at", String(now - 10),
+      "--allow-switch", "--no-restart-instances", ...(platform === "codex" ? [] : ["--ignore-running"]),
+    ], envBase);
+    assert.equal(result.code, 0, result.json?.reason || result.stderr);
+    assert.equal(result.json.switched, true);
+    assert.equal(result.json.switchDetected, undefined);
+    assert.equal(result.json.targetAccount.usable, true);
+    assert.deepEqual(commandTrace.filter((c) => c.startsWith("switch:")), [`switch:${result.json.targetAccount.id}`]);
+    assert.equal(live.length, 3);
+    assert.ok(live.includes(ids[0]) && live.includes(result.json.targetAccount.id));
+    assert.equal(JSON.parse(db.prepare("SELECT state FROM account_index_state").get().state).revision, 13);
+  } finally {
+    db.close();
+    fs.unlinkSync(dbPath);
+  }
+}
+
+async function testCodexRenewals() {
+  const previousHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  const dbPath = path.join(cockpitHome, "codex_accounts.sqlite");
+  const db = new DatabaseSync(dbPath);
+  const authPath = path.join(codexHome, "auth.json");
+  const client = { cockpitDir: cockpitHome, wsPort: port, authToken: "test-tok" };
+  const t = now - 60;
+  const opts = {
+    platform: "codex", subcommand: "switch", strategy: "nearest-deadline", timeoutMs: 3000,
+    observedAtMs: t * 1000 + 400, fromWorkspaceId: "ws-a", fromEmail: "a@example.com", currentExhausted: true,
+  };
+  const save = (data, when) => {
+    fs.writeFileSync(authPath, JSON.stringify(data));
+    fs.utimesSync(authPath, when, when);
+  };
+  const idToken = (sid, auth_time = t - 3600) => makeSyntheticJwt({
+    email: opts.fromEmail, sid, auth_time,
+    "https://api.openai.com/auth": {
+      chatgpt_plan_type: "team", chatgpt_user_id: "test-user", chatgpt_account_id: "ws-a",
+    },
+  });
+  const original = {
+    auth_mode: "chatgpt", last_refresh: new Date((t - 600) * 1000).toISOString(),
+    tokens: {
+      id_token: idToken("session-one"), account_id: "ws-a",
+      access_token: "synthetic-access", refresh_token: "synthetic-refresh",
+    },
+  };
+  const refreshed = { ...original, last_refresh: new Date((t + 1) * 1000).toISOString() };
+  const readStart = () => readPlatformSwitchActivity(cockpitHome, "codex");
+  try {
+    db.exec(`
+      CREATE TABLE account_index_state (singleton INTEGER PRIMARY KEY, state TEXT);
+      INSERT INTO account_index_state VALUES (1, '{"current_id":"a","revision":1}');
+      CREATE TABLE summaries (account_id TEXT, plan_type TEXT, provider_user_id TEXT, last_used INTEGER);
+      INSERT INTO summaries VALUES ('a', 'team', 'test-user', 0), ('b', 'team', NULL, NULL);
+    `);
+    const advance = db.prepare("UPDATE account_index_state SET state = json_set(state, '$.revision', json_extract(state, '$.revision') + 1)");
+    let onList, onRefresh;
+    scenario = {
+      accounts: [
+        { id: "a", workspaceAccountId: "ws-a", email: opts.fromEmail },
+        { id: "b", workspaceAccountId: "ws-b", email: opts.fromEmail },
+      ],
+      quotas: {
+        a: buildSampleQuotaForPlatform("codex", "exhausted", now),
+        b: buildSampleQuotaForPlatform("codex", "healthy", now),
+      },
+      onCommand(cmd) {
+        if (cmd.operation === "list") onList?.();
+        if (cmd.operation === "quota" && cmd.refresh) {
+          advance.run();
+          onRefresh?.(cmd.accountId);
+        }
+      },
+    };
+    // No Codex CLI write in a Codex host. Exercise both live batches and the final observation.
+    for (const phase of ["revision", "before", "list", "source", "candidate"]) {
+      save(phase === "before" ? refreshed : original, phase === "before" ? t + 1 : t - 600);
+      const start = readStart();
+      onList = phase === "list" ? () => save(refreshed, t + 1) : null;
+      onRefresh = (id) => {
+        if (phase === "source" && id === "a") {
+          save({ ...original, tokens: { ...original.tokens, refresh_token: "rotated-refresh" } }, t + 2);
+        }
+        if (phase === "candidate" && id === "b") {
+          const access_token = makeSyntheticJwt({ iat: t + 2, "https://api.openai.com/auth": { chatgpt_user_id: "test-user" } });
+          save({ ...refreshed, tokens: { ...refreshed.tokens, access_token } }, t + 2);
+        }
+      };
+      const snap = await loadPlatformStatus(client, opts);
+      assert.equal((await snap.selectCandidate(new Set(["a"]))).id, "b");
+      assert.equal(await observeSwitch(client, opts, start, snap, {}), null, phase);
+    }
+    assert.equal(JSON.parse(db.prepare("SELECT state FROM account_index_state").get().state).revision, 11);
+    console.log("PASS Test 60: Codex quota writebacks and same-session renewals before startup, List and both live batches");
+
+    onList = onRefresh = null;
+    for (const phase of ["login", "new-session", "rewrite", "round-trip", "loss", "token-loss"]) {
+      scenario.liveQuotas = phase === "rewrite" ? { a: buildSampleQuotaForPlatform("codex", "healthy", now) } : {};
+      const login = { ...refreshed, tokens: { ...original.tokens, id_token: idToken("new-session", t + 1) } };
+      save(phase === "login" ? login : original, phase === "login" ? t + 1 : t - 600);
+      const start = readStart();
+      const snap = await loadPlatformStatus(client, opts);
+      if (phase === "new-session") {
+        save({ ...refreshed, tokens: { ...original.tokens, id_token: idToken("session-two") } }, t - 600);
+      }
+      if (phase === "rewrite") save(original, t + 1);
+      if (phase === "round-trip") {
+        save(refreshed, t + 2);
+        db.prepare("UPDATE summaries SET last_used = ?").run(t);
+      }
+      if (phase === "loss") save({ ...refreshed, tokens: {} }, t + 1);
+      if (phase === "token-loss") save({ ...refreshed, tokens: { ...original.tokens, access_token: "" } }, t + 1);
+      const seen = await observeSwitch(client, opts, start, snap, {});
+      assert.equal(seen?.reason, phase.endsWith("loss") ? "external_identity_mismatch" : "external_switch_detected", phase);
+      const signal = { "new-session": "auth.session", "round-trip": "summaries.last_used", loss: "client_identity" }[phase];
+      assert.ok(seen.switchDetected.signals.includes(signal || "auth.mtimeMs"), phase);
+      if (phase === "rewrite") {
+        assert.equal(seen.currentAccount.usable, true);
+        assert.equal(seen.ok, false, "mtime alone cannot confirm a healthy external switch");
+      }
+      if (phase === "round-trip") {
+        assert.deepEqual(seen.switchDetected.signals, ["summaries.last_used"]);
+        assert.equal(Date.parse(seen.switchDetected.latestSwitchAtIso), t * 1000);
+      }
+      assert.doesNotMatch(JSON.stringify(seen), /synthetic-access|synthetic-refresh|session-one|session-two|new-session|[a-f0-9]{64}/);
+      db.exec("UPDATE summaries SET last_used = 0");
+    }
+    // A second-resolution auth_time at T cannot prove that the login
+    // predates the read at T+400 ms. The file was written at T+751 ms.
+    const sameSecond = new Date(t * 1000 + 751).toISOString();
+    for (const authTime of [t - 1, t]) {
+      save({ ...original, last_refresh: sameSecond, tokens: { ...original.tokens, id_token: idToken("session-one", authTime) } }, t + 0.751);
+      const start = readStart();
+      const seen = await observeSwitch(client, opts, start, await loadPlatformStatus(client, opts), {});
+      if (authTime < t) {
+        assert.equal(seen, null);
+      } else {
+        assert.equal(seen?.reason, "external_switch_detected");
+        assert.deepEqual(seen.switchDetected.signals, ["auth.mtimeMs"]);
+      }
+    }
+    clearLocalCodexAuth(codexHome);
+    const noAuth = readStart();
+    assert.equal(await observeSwitch(client, opts, noAuth, await loadPlatformStatus(client, opts), {}), null);
+    console.log("PASS Test 61: Same-second re-login blocks, earlier sessions and absent local auth remain supported");
+
+    // Keep all four identity fields available from the access token alone.
+    const accessToken = (sid) => makeSyntheticJwt({
+      iat: t + 2, auth_time: t - 3600, sid,
+      "https://api.openai.com/profile": { email: opts.fromEmail },
+      "https://api.openai.com/auth": {
+        chatgpt_plan_type: "team", chatgpt_user_id: "test-user", chatgpt_account_id: "ws-a",
+      },
+    });
+    for (const change of ["repeat-sid", "other-sid", "remove-id", "rollback", "rollback-same-mtime"]) {
+      save(original, t - 600);
+      const start = readStart();
+      const snap = await loadPlatformStatus(client, opts);
+      const tokens = { ...original.tokens, access_token: accessToken(change === "other-sid" ? "session-two" : "session-one") };
+      if (change === "remove-id") delete tokens.id_token;
+      const last_refresh = change.startsWith("rollback") || change === "other-sid"
+        ? new Date((t - 601) * 1000).toISOString() : refreshed.last_refresh;
+      save({ ...original, last_refresh, tokens }, change === "rollback-same-mtime" ? t - 600 : t + 2);
+      assert.deepEqual(readStart().local, start.local, change);
+      const seen = await observeSwitch(client, opts, start, snap, {});
+      if (change === "repeat-sid") {
+        assert.equal(seen, null, "a repeated session claim is a renewal");
+      } else if (change === "other-sid") {
+        assert.equal(seen?.reason, "external_switch_detected");
+        assert.ok(seen.switchDetected.signals.includes("auth.session"));
+      } else {
+        assert.equal(seen?.reason, "external_identity_mismatch", change);
+        assert.ok(seen.switchDetected.signals.includes("identity_unverified"));
+        assert.ok(!seen.switchDetected.signals.includes("auth.session"));
+      }
+    }
+    console.log("PASS Test 62: Duplicate sid is harmless, different sid, lost ID token and last_refresh rollback block");
+  } finally {
+    db.close();
+    fs.unlinkSync(dbPath);
+    clearLocalCodexAuth(codexHome);
+    if (previousHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousHome;
+  }
+}
+
+async function testActivityComparisons() {
+  const observed = now - 30;
+  const before = observed - 3600;
+  const run = (...args) => {
+    commandTrace = [];
+    return runCli([
+      "switch", "--platform", "grok", "--ignore-running", "--no-restart-instances", "--allow-switch",
+      "--observed-at", String(observed * 1000 + 750), ...args,
+    ], envBase);
+  };
+  const quota = (remainingPercent) => ({ status: "available", data: { remainingPercent, resetAt: now + 3600 } });
+  const file = path.join(cockpitHome, "grok_accounts.sqlite");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`
+      CREATE TABLE account_index_state (singleton INTEGER, state TEXT);
+      INSERT INTO account_index_state VALUES (1, '{"current_id":1}');
+      CREATE TABLE summaries (account_id INTEGER, last_used TEXT);
+      INSERT INTO summaries VALUES (1, NULL), (2, '0');
+    `);
+    scenario = {
+      accounts: [{ id: 1, isCurrent: "1", last_used: String(before) }, { id: "2", current: "false", lastUsed: null }],
+      quotas: { 1: quota(0), 2: quota(90) },
+      onCommand(cmd) {
+        if (cmd.operation === "list") {
+          db.prepare("UPDATE summaries SET last_used = ? WHERE account_id = 1").run(before);
+        } else if (cmd.refresh && cmd.accountId === "2") {
+          db.exec(`UPDATE account_index_state SET state = '{"currentAccountId":" 1 "}';`);
+          db.prepare("UPDATE summaries SET last_used = ? WHERE account_id = 2").run(before * 1000);
+          scenario.accounts = [
+            { id: "2", current: "0", switchedAt: new Date(before * 1000).toISOString() },
+            { id: "1", lastUsed: before * 1000 },
+          ];
+        }
+      },
+    };
+    const synced = await run("--from-account-id", "1");
+    assert.equal(synced.code, 0, synced.json?.reason || synced.stderr);
+    assert.equal(synced.json.fromAccount.id, "1");
+    assert.deepEqual(commandTrace.filter((c) => c.startsWith("switch:")), ["switch:2"]);
+    for (const when of [observed - 1, observed]) {
+      scenario.onCommand = (cmd) => {
+        if (cmd.refresh && cmd.accountId === "2") db.prepare("UPDATE summaries SET last_used = ?").run(when);
+      };
+      const advanced = await run();
+      assert.deepEqual(advanced.json.switchDetected.signals, ["summaries.last_used"]);
+      assert.equal(advanced.code, 1);
+      assert.ok(!commandTrace.includes("switch:2"));
+    }
+  } finally {
+    db.close();
+    fs.unlinkSync(file);
+  }
+  scenario = {
+    accounts: [{ id: 2, current: "false" }, { id: 1, current: "true", last_used: observed }],
+    quotas: { 1: quota(0), 2: quota(90) },
+    onCommand(cmd) {
+      if (cmd.refresh) scenario.accounts = [{ id: "1", isCurrent: 1, lastUsed: observed * 1000 }, { id: "2", current: "0" }];
+    },
+  };
+  const listOnly = await run();
+  assert.equal(listOnly.json.targetAccount.id, "2");
+  console.log("PASS Test 63: Historic backfills and equivalent List/index representations pass, same-second advances block");
+
+  const historyPath = path.join(cockpitHome, "switch_history.sqlite");
+  const history = new DatabaseSync(historyPath);
+  try {
+    history.exec("CREATE TABLE history (sequence TEXT, scope TEXT, timestamp)");
+    const add = history.prepare("INSERT INTO history VALUES (?, ?, ?)");
+    add.run("8", "grok", String(before));
+    add.run("9", "grok", String(before * 1000));
+    add.run("10", "codex", String(now));
+    scenario.onCommand = (cmd) => {
+      if (cmd.refresh && cmd.accountId === "2") history.exec("UPDATE history SET sequence = '10' WHERE sequence = '8'");
+    };
+    const advanced = await run();
+    assert.equal(advanced.code, 1);
+    assert.deepEqual(advanced.json.switchDetected.signals, ["history.sequence"]);
+    assert.ok(!commandTrace.includes("switch:2"));
+    scenario.onCommand = null;
+    add.run("11", "GROK", null);
+    add.run("12", "grok", before);
+    add.run("13", "grok", before * 1000);
+    add.run("14", "grok", new Date(before * 1000).toISOString());
+    const iso = new Date(observed * 1000 + 751).toISOString();
+    const sqlDate = new Date((observed + 1) * 1000).toISOString().replace("T", " ").slice(0, 19);
+    // Only one row is newer in each mixed history. The count, sequence and
+    // current ID stay fixed, so no secondary signal can mask a parser failure.
+    for (const [stamp, expected] of [
+      [iso, observed * 1000 + 751], [iso.toLowerCase(), observed * 1000 + 751],
+      [iso.replace("T", "t"), observed * 1000 + 751], [sqlDate, (observed + 1) * 1000],
+      [iso.replace("T", " ").replace("Z", "+00:00"), observed * 1000 + 751],
+      [observed + 1, (observed + 1) * 1000], [String(observed + 1), (observed + 1) * 1000],
+      [observed * 1000 + 751, observed * 1000 + 751], [String(observed * 1000 + 751), observed * 1000 + 751],
+    ]) {
+      history.prepare("UPDATE history SET timestamp = ? WHERE sequence = '11'").run(stamp);
+      const newer = await run();
+      assert.equal(newer.code, 1, String(stamp));
+      assert.deepEqual(newer.json.switchDetected.signals, ["history.timestamp"]);
+      assert.equal(Date.parse(newer.json.switchDetected.latestSwitchAtIso), expected);
+      assert.ok(!commandTrace.includes("switch:2"));
+    }
+  } finally {
+    history.close();
+    fs.unlinkSync(historyPath);
+  }
+  console.log("PASS Test 64: Scoped sequence rollover and mixed epoch, ISO and SQLite UTC histories detect round trips");
+
+  scenario = {
+    accounts: [
+      { id: "a", email: "a@example.com", workspaceAccountId: "shared" },
+      { id: "b", email: "b@example.com", workspace_account_id: "shared" },
+      { id: "c", email: "a@example.com", workspaceAccountId: "other" },
+    ],
+    quotas: { a: quota(100), b: quota(90), c: quota(0) },
+  };
+  const source = ["--from-workspace-id", "SHARED", "--from-email", "a@example.com", "--current-exhausted"];
+  const automatic = await run(...source, "--strategy", "most-remaining");
+  assert.equal(automatic.json.targetAccount.id, "b");
+  const explicit = await run(...source, "--to", "a");
+  assert.equal(explicit.json.reason, "explicit_target_unusable");
+  assert.ok(!commandTrace.includes("switch:a"));
+  const unknown = await run("--from-email", "a@example.com", "--current-exhausted");
+  assert.equal(unknown.json.reason, "external_identity_mismatch");
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+  // Only A matches both source identifiers. A missing field on B or C is not an exact match.
+  scenario.accounts = [
+    { id: "b", workspaceAccountId: "shared" },
+    { id: "c", email: "a@example.com" },
+    { id: "a", workspaceAccountId: "shared", email: "a@example.com" },
+  ];
+  scenario.quotas.c = quota(95);
+  const partial = await run(...source, "--strategy", "most-remaining");
+  assert.equal(partial.code, 0);
+  assert.equal(partial.json.targetAccount.id, "c");
+  assert.deepEqual(commandTrace.filter((c) => c.startsWith("switch:")), ["switch:c"]);
+  const exhausted = await run(...source, "--to", "a");
+  assert.equal(exhausted.code, 2);
+  assert.equal(exhausted.json.reason, "explicit_target_unusable");
+  assert.equal(exhausted.json.targetAccount.usable, false);
+  assert.ok(!commandTrace.includes("switch:a"));
+  scenario.accounts.push({ ...scenario.accounts[2], id: "d" });
+  scenario.quotas.d = quota(0);
+  const duplicate = await run(...source);
+  assert.equal(duplicate.json.reason, "external_identity_mismatch");
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+  // Duplicate exact source matches MUST still block even when another row C carries a stale current:true flag (both auto and --to)
+  scenario.accounts[1].current = true;
+  const dupWithCurrentAuto = await run(...source, "--strategy", "most-remaining");
+  assert.equal(dupWithCurrentAuto.code, 1);
+  assert.equal(dupWithCurrentAuto.json.reason, "external_identity_mismatch");
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+  const dupWithCurrentTo = await run(...source, "--to", "a");
+  assert.equal(dupWithCurrentTo.code, 1);
+  assert.equal(dupWithCurrentTo.json.reason, "external_identity_mismatch");
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+  console.log("PASS Test 65: Exact workspace and email take precedence over partial mappings, ties stop writes");
+
+  for (const [leading, lagging] of [["last_used", "lastUsed"], ["lastUsed", "last_used"]]) {
+    const current = { id: "a", current: true, [leading]: before, [lagging]: before - 60 };
+    scenario = {
+      accounts: [current, { id: "b" }],
+      quotas: { a: quota(100), b: quota(90) },
+      onCommand(cmd) {
+        if (cmd.refresh) current[lagging] = String(before * 1000);
+      },
+    };
+    const backfill = await run("--to", "b");
+    assert.equal(backfill.code, 0);
+    assert.equal(backfill.json.switched, true, backfill.json.reason);
+    assert.equal(backfill.json.switchDetected, undefined);
+    assert.deepEqual(commandTrace.filter((c) => c.startsWith("switch:")), ["switch:b"]);
+    scenario.onCommand = (cmd) => { if (cmd.refresh) current[lagging] = observed + 1; };
+    const moved = await run("--to", "b");
+    assert.equal(moved.json.reason, "already_switched_externally");
+    assert.deepEqual(moved.json.switchDetected.signals, ["list." + lagging]);
+    assert.ok(!commandTrace.includes("switch:b"));
+  }
+  console.log("PASS Test 66: Dual List aliases share a maximum, only a real advance signals an external switch");
+}
+
+async function testDrainProcesses() {
+  const names = new Set(["node", "tasklist", "ps"]);
+  for (const windows of [true, false]) {
+    const row = (pid, name) => windows ? `"${name}.exe","${pid}","Console","1","256 K"\r\n` : `  ${pid} ${name}\n`;
+    const probe = { pid: process.pid + 1, status: 0, stdout: row(process.pid, "node") + row(process.pid + 1, windows ? "tasklist" : "ps") };
+    assert.deepEqual(matchingProcessNames(probe, names, windows), []);
+    probe.stdout += row(process.pid + 2, "node");
+    assert.deepEqual(matchingProcessNames(probe, names, windows), [windows ? "node.exe" : "node"]);
+    assert.throws(() => matchingProcessNames({ ...probe, status: 1 }, names, windows));
+    assert.throws(() => matchingProcessNames({ ...probe, stdout: "" }, names, windows));
+  }
+  const actual = await runCli(["drain-check", "--platform", "grok", "--process-names", "cockpit-fixture-idle"], envBase);
+  if (actual.code === 3) {
+    // A sandbox can deny process enumeration. Independently confirm that denial.
+    const windows = process.platform === "win32";
+    assert.throws(() => execFileSync(windows ? "tasklist" : "ps", windows ? ["/FO", "CSV", "/NH"] : ["-eo", "pid=,comm="],
+      { stdio: "ignore", timeout: 5000 }));
+    assert.equal(actual.json.drainState, "unverified");
+    assert.equal(actual.json.clearToSwitch, false);
+    assert.match(actual.json.probeErrors[0], /Process enumeration failed/);
+  } else {
+    assert.equal(actual.code, 0, actual.stderr);
+    assert.equal(actual.json.drainState, "confirmed_clear");
+  }
+  console.log("PASS Test 67: Named process drain ignores only its own PIDs and still detects other instances and errors");
+}
+
+async function testPublicPaths() {
+  const paths = [
+    "Q:\\fixture-private\\directory with spaces\\probe.json",
+    "Q:\\fixture-private\\Members' Files\\probe.json",
+    "z:/fixture-private/folder/probe.json",
+    "\\\\fixture-private\\share\\probe.json",
+    "\\\\?\\Q:\\fixture-private\\probe.json",
+    "/srv/fixture-private/directory with spaces/probe.json",
+    "/srv/fixture-private/Members' Files/probe.json",
+    "file:///opt/fixture-private/probe.json",
+  ];
+  for (const file of paths) {
+    const detail = sanitizePayloadForPublic({
+      message: `EACCES: permission denied, lstat '${file}' (denied)`,
+      error: `quota path=${file}`,
+      embeddedJsonError: JSON.stringify({ error: `lstat '${file}'`, ok: false }),
+      path: file,
+      extra: [file, JSON.stringify({ location: file })],
+    });
+    assert.doesNotMatch(JSON.stringify(detail), /fixture-private|probe\.json|directory with spaces|Members' Files|Files/);
+    assert.match(detail.message, /EACCES.*lstat.*REDACTED_PATH.*denied\)/);
+    assert.match(detail.embeddedJsonError, /"error":"lstat '\[REDACTED_PATH\]'","ok":false/);
+  }
+  const url = "See https://example.com/help or ws://127.0.0.1:1234 for status";
+  assert.equal(sanitizePayloadForPublic(url), url);
+
+  scenario = {
+    accounts: [{ id: "a", current: true }, { id: "b" }],
+    quotas: { a: new Error(`EACCES: lstat '${paths[1]}'`), b: new Error(`open '${paths[6]}'`) },
+  };
+  const status = ["status", "--platform", "grok", "--refresh"];
+  const local = await runCli(status, envBase);
+  assert.equal(local.code, 0);
+  assert.ok(local.json.accounts[0].quotaError.includes(paths[1]));
+  assert.ok(local.json.quotaErrors[1].error.includes(paths[6]));
+  const safe = await runCli([...status, "--public-safe"], envBase);
+  assert.equal(safe.code, 0);
+  assert.doesNotMatch(safe.raw, /fixture-private|probe\.json|Members' Files|Files/);
+  assert.equal(safe.json.quotaErrors.length, 2);
+  assert.ok(safe.json.quotaErrors.every((q) => q.error.includes("REDACTED_PATH")));
+
+  const outside = path.join(tmpDir, "fixture-private outside home");
+  const missing = { ...envBase, COCKPIT_TOOLS_HOME: outside, COCKPIT_SERVER_JSON: "" };
+  const localError = await runCli(status, missing);
+  assert.match(localError.stderr, /fixture-private/);
+  const publicError = await runCli([...status, "--public-safe"], missing);
+  assert.equal(publicError.code, 1);
+  assert.match(publicError.stderr, /server\.json not found.*REDACTED_PATH/);
+  assert.doesNotMatch(publicError.stderr, /fixture-private|outside home/);
+  const invalid = await runCli(["status", "--platform", paths[6], "--redact-pii"], envBase);
+  assert.equal(invalid.code, 1);
+  assert.doesNotMatch(invalid.stderr, /fixture-private|probe\.json|Members' Files|Files/);
+
+  // Trigger the top-level lstat error deterministically, without changing ACLs.
+  const denyAuthStat = `
+    import fs from "node:fs";
+    import path from "node:path";
+    const lstat = fs.lstatSync;
+    fs.lstatSync = (file, ...args) => {
+      if (file === path.join(process.env.CODEX_HOME, "auth.json")) {
+        throw new Error("EACCES: permission denied, lstat '" + file + "'");
+      }
+      return lstat(file, ...args);
+    };
+  `;
+  const preload = ["--import", "data:text/javascript," + encodeURIComponent(denyAuthStat)];
+  for (const codexDir of [outside, path.join(tmpDir, "fixture-private Members' Files")]) {
+    const denied = await runCli(["drain-check", "--platform", "codex", "--public-safe"],
+      { ...envBase, CODEX_HOME: codexDir }, preload);
+    assert.equal(denied.code, 1);
+    assert.match(denied.stderr, /EACCES.*lstat.*REDACTED_PATH/);
+    assert.doesNotMatch(denied.stderr, /fixture-private|outside home|Members' Files|Files|auth\.json/);
+  }
+  console.log("PASS Test 68: Public JSON, quota errors and stderr mask absolute paths outside home, default diagnostics remain intact");
+}
+
 try {
   const transportOnly = process.argv.includes("--transport-only");
   if (!transportOnly) await testCreditGuards();
   await testCliTransport();
   await testSwitchRefresh();
   await testSwitchGuards();
-  console.log(transportOnly ? "\nAll 18 targeted tests passed." : "\nAll 58 regression tests passed.");
+  await testQuotaIndexWrites("grok");
+  if (!transportOnly) await testQuotaIndexWrites("codex");
+  console.log("PASS Test 59: Quota writes advance the SQLite index revision without blocking a switch");
+  await testCodexRenewals();
+  await testActivityComparisons();
+  await testDrainProcesses();
+  await testPublicPaths();
+  console.log(transportOnly ? "\nAll 28 targeted tests passed." : "\nAll 68 regression tests passed.");
 } finally {
   for (const dir of denyDirsToRestore) {
     try {

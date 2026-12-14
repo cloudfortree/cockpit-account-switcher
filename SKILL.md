@@ -31,7 +31,7 @@ license: GPL-3.0-only
 
    - 已知原 Cockpit 账号 ID 时追加 `--from-account-id <id>`，无需为查 ID 刷全池。无工作空间的平台省略工作空间参数。客户端已确认归零且缓存可能滞后时追加 `--current-exhausted`。默认 `--strategy nearest-deadline`，按用户指定策略或 `--to <id>` 调整。
    - 单次调用完成宿主自保护、排空、多工作空间核验、缓存初筛、按需实时刷新、持锁复核、切号和运行中桌面重启。只自动切入实时核实 `usable === true` 的套餐号。转入后台时等待原回执，禁止重切。
-   - **从读取开始到写盘前，检测到手动或其他对话切号即停止覆写**，包括切回原号。查看 `switchDetected` 与 `currentAccount` 实时额度。`external_switch_detected`（新号不可用）或 `external_identity_mismatch`（身份不明）时暂停派发，报告并等待决定。
+   - **从读取开始到写盘前，检测到外部切号即停止覆写**，包括切回原号。配额回写引起的索引版本变化和可识别的同号续期不触发阻断。若返回 `external_switch_detected` 或 `external_identity_mismatch`，暂停派发，核对 [`switchDetected` 信号](references/protocol-and-quotas.md#切号观察与互斥)与 `currentAccount` 实时额度，报告并等待决定。
 3. **重载并续跑**。退出码为 `0` 时，`switched: true` 或 `already_switched_externally` 表示需要重载认证，`current_account_still_usable` 表示原号可继续使用。
    - **摘要新鲜**（无 `staleQuotaNote` 且 `summaryStale !== true`）时，长驻桥接重连后一次查询身份与限额并允许对账恢复（兼容参数 `{ includeIdentity: true, includeRateLimits: true, reconcileQuota: true }`），同轮按 `threadId` 查询原会话。无需先只读再对账。
    - 核对生效身份和套餐余量。已 `running` 则跟进，仍挂起且有未完成任务才恢复。已完成则按原授权推进下一步或交付，保留待用户确认项。

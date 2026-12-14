@@ -24,13 +24,14 @@
   - `codex`：扫描 `$CODEX_HOME/sessions` 近期 `rollout-*.jsonl`（按 `threadId` 去重取最新，扫描深度上限 6 层）及可选 `--mcp-log-dir`；目录超深、读取失败或文件读取异常均记入 `probeErrors` 并以退出码 `3`（`drain_probe_failed`）阻断。
   - `antigravity` / `antigravity_ide`：具备严格本地回环 `$ANTIGRAVITY_LS_ADDRESS` 与 `$ANTIGRAVITY_CSRF_TOKEN` 时依次请求 `GetAllCascadeTrajectories` 与 `ListConversations`（两个请求均强制 `redirect: "error"` 禁止重定向越界，且不输出用户对话标题）。
   - `claude_manager`：扫描 `~/.claude/projects` 近期 `.jsonl` 会话文件（该平台扫描窗口上限为 `300` 秒，输出 `effectiveActiveWindowSec: 300`）。
-- **无内置本地探测的平台（`probeSupported: false`、`drainState: "unverified"`）**：默认 `clearToSwitch: false` 并以退出码 `3`（`drain_unverified`）阻断自动切号，防止把“未检测到”误判为“已确认空闲”；可传入 `--process-names` 探测活跃 CLI 进程，或在人工/宿主侧确认同账号确无在途请求后再传 `--ignore-running`。
+- **无内置本地探测的平台**默认返回 `probeSupported: false`、`drainState: "unverified"`、`clearToSwitch: false`，以退出码 `3`（`drain_unverified`）阻断自动切号。可用 `--process-names` 探测活跃 CLI 进程，或在人工或宿主确认同账号确无在途请求后再传 `--ignore-running`。
+- **进程名探测**按 PID 排除本次脚本及其 `tasklist` 或 `ps` 子进程。其他同名进程仍计入活跃会话。枚举失败或结果无法解析时按未核实处理。宿主祖先进程保护独立执行。
 
 ## 切号前双重核验载荷
 
 - **客户端**。一次只读获取生效邮箱、套餐、工作空间 UUID（如适用）、周期余量与附加 `Credit` 开关。传 `--from-email` 和 `--from-workspace-id`（如 `rateLimits.accountId`）。已知原 Cockpit 账号 ID 时另传 `--from-account-id`。身份无法核实时暂停自动切号。
 - **观察起点**。把发起上述读取时的时间戳、`waiting_quota` 触发时间或已有 `observedAtIso` 传给 `--observed-at`。缺失时按脚本启动时刻和来源身份兜底。不要为获取时间戳额外刷新全池，也不要用 `latestSwitchAtIso` 代替读取起点。
-- **来源与竞争**。客户端已确认归零且缓存可能滞后时追加 `--current-exhausted`。省略 Cockpit ID 时，脚本按唯一工作空间或唯一邮箱定位原号，从自动与指定目标中排除。写盘前按平台持锁复查排空、身份和[切号记录](protocol-and-quotas.md#切号观察与互斥)。期间有人手动切号、其他对话先切或切回原号时均不覆写，`--to` 也不例外。
+- **来源与竞争**。客户端已确认归零且缓存可能滞后时追加 `--current-exhausted`。省略 Cockpit ID 时，优先选取工作空间与邮箱都精确匹配的唯一原号。仅部分字段匹配的记录不能取代它。列表缺少工作空间映射时可按唯一邮箱匹配。已耗尽的来源从自动与指定目标中一并排除。无法确定生效账号和耗尽来源时暂停。写盘前按平台持锁复查排空、身份和[切号记录](protocol-and-quotas.md#切号观察与互斥)。期间有人手动切号、其他对话先切或切回原号时均不覆写，`--to` 也不例外。
 
 ```powershell
 # 在技能根目录执行，使用客户端实时身份。已知原 Cockpit 账号 ID 时追加 --from-account-id
@@ -40,7 +41,7 @@ node scripts/cockpit_switch.mjs switch --platform codex --observed-at $ObservedA
 | 结果 | 处置 |
 | :--- | :--- |
 | `already_switched_externally` | 退出码 `0`，`switched: false`。观察到当前生效账号实时可用，核对后[同步认证](#长驻服务状态同步)。`--dry-run` 仅提供 `onSuccessfulSwitch` 预览。 |
-| `external_switch_detected` | 退出码 `1`，`switched: false`。查看 `switchDetected`、`localClientIdentity` 和 `currentAccount`。当前号已耗尽、仅有 Credit 或实时额度未核实，暂停派发并报告，等待决定，禁止自动改选或消费 Credit。 |
+| `external_switch_detected` | 退出码 `1`，`switched: false`。查看 `switchDetected`、`localClientIdentity` 和 `currentAccount`。当前号已耗尽、仅有 Credit、实时额度未核实，或仅凭锁竞争、认证文件写入时间无法确认外切成功。暂停派发并报告，等待决定，禁止自动改选或消费 Credit。 |
 | `current_account_still_usable` | 原号恢复，核对过期摘要或扣费风险提示后继续原会话。 |
 | `switched: true` | 退出码 `0` 时同步认证。退出码 `4` 时凭据已落盘，仅修复[桌面重启](#桌面实例切号重启流程)，禁止重切。 |
 | `external_identity_mismatch` / `switch_receipt_unconfirmed` | 退出码 `1`。多工作空间无法唯一匹配、身份变更或回执不明时只读核验账号、工作空间及额度，禁止自动唤醒或重复写入。 |

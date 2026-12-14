@@ -55,10 +55,21 @@ Cockpit-Tools 桌面端启动后在 `~/.cockpit_tools/server.json`（可通过 `
 
 ## 切号观察与互斥
 
-- **起点**。`status`、`drain-check` 输出请求开始时刻 `observedAtIso`，可探得时另附最近切号信号时间 `latestSwitchAtIso`。`switch --observed-at <time>` 接受 Unix 秒、毫秒或 ISO 8601 时间。传读取请求开始时刻或限额事件时间。省略时用脚本启动时刻和来源身份，无法仅靠启动时间追溯更早的同号往返。
-- **只读证据**。按平台检查账号 SQLite 的 `summaries.last_used` 与 `account_index_state.state.current_id`、`switch_history.sqlite` 中对应 `scope` 的 `history.timestamp`、账号列表的 `last_used` / `lastUsed` / `switchedAt` 与当前标记，以及 Codex `auth.json` 的修改时间和身份。秒级记录只计严格晚于起点所在秒的记录，毫秒级时间按毫秒比较。凭据文件重写也可能触发保守停顿。
-- **互斥**。写盘前独占 Cockpit 目录下的 `.cockpit_switch_<platform>.lock`，短暂退避等待同平台调用，回收死进程或超时旧锁。持锁重新排空、读列表并与启动快照比较，直至写盘操作返回或失败后释放。锁仅协调遵守该约定的脚本进程。
-- **观察结果**。发现记录前移、当前身份变化或来源不符时返回 `switched: false`，附 `switchDetected` 的信号与时间、实时 `currentAccount`、`localClientIdentity`、`desktopInstances`。切回原号也停止覆写。已实刷的生效账号复用本次结果，其他账号先实时查询。发生歧义时返回的账号仅供排障。详见[结果分流](drain-and-recovery.md#切号前双重核验载荷)。
+传入读取客户端身份和限额的开始时刻或限额事件时间。`switch --observed-at <time>` 接受 Unix 秒、毫秒或 ISO 8601 时间，也可复用 `status` 或 `drain-check` 的 `observedAtIso`。省略时从脚本启动时刻观察，无法仅凭当前身份追溯更早的同号往返。只读命令中的 `latestSwitchAtIso` 可能包含认证文件的写入时间，排障时以 `switchDetected.signals` 判断阻断原因。
+
+脚本在首次 `list` 前、取得列表后和写盘前分别读取快照。任何独立的切号证据都能阻止覆写，包括切到其他账号又切回原号。
+
+| 证据 | 判断方式 |
+| --- | --- |
+| `current_id`、`list.current` | 统一账号 ID 的字符串和数字表示，识别布尔值及其数字、字符串形式。已有另一来源指向同一账号时，补齐或省略重复标记不触发告警。两个明确 ID 发生变化时即使其他来源滞后也停止。配额回写会递增通用索引 `revision`，切号检测忽略该字段。 |
+| `summaries.last_used`、列表的 `last_used` / `lastUsed` / `switchedAt` | 每个账号的列表双别名 `last_used` 与 `lastUsed` 取较大值，`switchedAt` 独立比较。首次读取时只认严格晚于观察起点的记录，秒级时间按该秒起点比较。字段改名或从缺失、零值回填观察秒之前的旧时间不算切号。已有时间在快照间前移时，即使同秒取整或宿主时钟略快，也会阻止覆写。 |
+| `history.timestamp`、`history.sequence` | 只看 `switch_history.sqlite` 中对应平台的 `scope`。逐条解析 Unix 秒、毫秒、数字字符串和日期时间后取最新值。日期与时间之间支持 `T`、`t` 或空格，保留显式时区，历史记录缺少时区时按 UTC 解析。还比较记录数与最大序号，缺少序号时用 `rowid`，同秒追加记录也能识别。 |
+| `source_identity`、`client_identity`、`identity_unverified` | 核对来源、当前账号、本地身份和工作空间。身份丢失、耗尽来源无法定位或匹配有歧义时暂停，返回的账号仅供排障。 |
+| `auth.mtimeMs`、`auth.session` | Codex 观察期间，若邮箱、用户、工作空间、套餐、认证模式和登录会话保持一致，仅令牌轮换或刷新时间推进可继续。两份令牌重复声明同一 `sid` 只计一次。新登录时间、会话变更、任一原有令牌丢失、`last_refresh` 倒退或无法解释的重写均阻止覆写。 |
+
+**启动前的续期**。若启动前已有 `auth.json` 写入，脚本要求工作空间与传入来源一致，或在未传工作空间时由当前索引印证原账号 ID。已传邮箱也须匹配。刷新时间须与文件写入时间吻合。JWT 的 `auth_time` 精度为秒，若提供该字段，登录时间须严格早于观察起点所在秒。同秒内无法确认先后，暂停覆写。续期不能抵消切号记录或其他身份冲突。
+
+**互斥与结果**。写盘前独占 Cockpit 目录下的 `.cockpit_switch_<platform>.lock`，短暂退避等待同平台调用，回收死进程或超时旧锁。持锁再次排空并复核列表，写盘请求结束后释放。锁仅协调遵守该约定的脚本进程。若刷新后出现切号信号或等待过锁，重新查询可定位的生效账号实时额度。只有 `platform_lock` 时也暂停，避免重复写入。详见[结果分流](drain-and-recovery.md#切号前双重核验载荷)。
 
 ## 全量支持平台与限额结构
 
@@ -131,8 +142,8 @@ Cockpit-Tools 桌面端启动后在 `~/.cockpit_tools/server.json`（可通过 `
 
 - **退出码语义**：
   - `0`：执行成功（`status`、`instances`、`drain-check` 确认空闲、`--dry-run` 预览、`switch --allow-switch` 切号及桌面重启确认成功，或已唯一核实 `usable === true` 的 `already_switched_externally` / `current_account_still_usable`）。
-  - `1` 表示参数或通信异常、`external_switch_detected`（期间已切号且当前套餐不可用或未核实）、`external_identity_mismatch`（身份或工作空间无法唯一证明）或 `switch_receipt_unconfirmed`（回执不明、目标冲突或分发后超时）。暂停派发，只读核验，禁止自动覆写。
+  - `1` 表示参数或通信异常、`external_switch_detected`（外切后套餐不可用或未核实，或仅有锁竞争、无法解释的认证重写）、`external_identity_mismatch`（身份或工作空间无法唯一证明）或 `switch_receipt_unconfirmed`（回执不明、目标冲突或分发后超时）。暂停派发，只读核验，禁止自动覆写。
   - `2`：无可用目标/候选，按 `reason` 区分：`no_usable_accounts`（全池核实耗尽/纯余额，存在可动用 Credit/重置卡时置 `creditConfirmationRequired: true` 并附带含 `recoveryResetAtIncomplete` 的 `accountsWithCreditsOnly[]`）、`no_accounts_configured`、`explicit_target_unusable`（`--force-current` 仅允许已核实且具可动用 Credit 的目标）、`no_eligible_candidates`、`quota_status_unverified`。
   - `3`：存在运行中会话（`sibling_sessions_still_running`）、无本地探测能力且未人工确认（`drain_unverified`）、排空探测异常或扫描超深（`drain_probe_failed`）、系统进程枚举异常（`desktop_probe_failed`）或运行于目标宿主进程树内（`caller_host_session_active`，不可由 `--ignore-running` 绕过）。
   - `4`：凭据已切换落盘（`switched: true`），但运行中桌面客户端重启未完成或发生异常（`switched_but_instance_restart_failed`，含异步 `spawn` 失败）；严禁重跑 `switch`，仅允许重新启动桌面客户端并按恢复提示核验续跑。
-- **凭据脱敏与公开安全模式**：默认输出对常见凭据模式进行脱敏（覆盖 `Authorization`/`Proxy-Authorization`、`Cookie`/`Set-Cookie`、自定义认证/CSRF 请求头、`Bearer`、JSON 敏感键、裸 JWT、`sk-...` 及深度超 5 层的嵌套回执 `[OMITTED_MAX_DEPTH]`，并省略 Antigravity 会话标题及主目录前缀），同时保留本地运维所需的账号诊断标识；需向公开 Issue 或外部日志分享结果时，传入 `--public-safe`（或 `--redact-pii`）进一步掩码邮箱、个人路径、用户/工作空间 ID 与会话文件名。
+- **凭据脱敏与公开安全模式**。默认输出遮盖 `Authorization` / `Proxy-Authorization`、`Cookie` / `Set-Cookie`、自定义认证与 CSRF 请求头、`Bearer`、JSON 敏感键、裸 JWT 和 `sk-...`，将深度超过 5 层的嵌套回执替换为 `[OMITTED_MAX_DEPTH]`，省略 Antigravity 会话标题及主目录前缀，保留本地诊断标识。向外部分享时传入 `--public-safe`（或 `--redact-pii`），进一步掩码邮箱、用户与工作空间 ID、会话文件名和 Windows / POSIX 绝对路径。路径保护覆盖主目录之外的自定义目录、配额错误、自由文本和标准错误输出。未加引号的路径可能含空格，公开模式会连同该行路径后的文字一起遮盖。

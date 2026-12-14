@@ -7,7 +7,7 @@
  *   node scripts/cockpit_switch.mjs --help
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -66,27 +66,22 @@ function scriptInvocationPath() {
   return raw;
 }
 
-function failCli(message, hint = "", exitCode = 1) {
+function diagnosticText(message) {
   const isPublicSafe =
     GLOBAL_PUBLIC_SAFE || process.argv.includes("--public-safe") || process.argv.includes("--redact-pii");
-  const clean = (s) => {
-    let out = redactSensitiveText(String(s));
-    if (isPublicSafe) {
-      out = scrubQuotedIdentifiersForPublic(redactHomePathsInText(out))
-        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmail(m))
-        .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, (m) => `[UUID:${shortOpaqueHash(m)}]`);
-    }
-    return out;
-  };
-  process.stderr.write(`[ERROR] ${clean(message)}\n`);
+  return isPublicSafe ? sanitizePayloadForPublic(String(message)) : redactSensitiveText(String(message));
+}
+
+function failCli(message, hint = "", exitCode = 1) {
+  process.stderr.write(`[ERROR] ${diagnosticText(message)}\n`);
   if (hint) {
-    process.stderr.write(`[HINT]  ${clean(hint)}\n`);
+    process.stderr.write(`[HINT]  ${diagnosticText(hint)}\n`);
   }
   process.exit(exitCode);
 }
 
 function printHelp() {
-  const cmd = `node "${scriptInvocationPath()}"`;
+  const cmd = `node "${GLOBAL_PUBLIC_SAFE ? "scripts/cockpit_switch.mjs" : scriptInvocationPath()}"`;
   const text = [
     "Cockpit-Tools Account Switcher & Drain Gate CLI",
     "",
@@ -496,12 +491,24 @@ const PUBLIC_SAFE_REF_KEYS = new Set([
 ]);
 const PUBLIC_SAFE_PATH_KEYS = new Set([
   "authFile",
+  "executable",
   "executablePath",
   "configuredAppPath",
   "userDataDir",
   "launchTarget",
   "path",
 ]);
+
+function redactPublicPaths(text) {
+  // Node filesystem errors normally quote the path; single-quoted paths may contain apostrophes
+  // (e.g. Members' Files), so match greedily to the closing quote on the line (stopping before
+  // double quotes so JSON string values stay bounded). For unquoted paths, hide the rest of the line.
+  return text
+    .replace(/"(?:file:|[a-z]:|~)?[\\/][^"\r\n]*"(?=$|[\s,;.:)\]}])/gi, '"[REDACTED_PATH]"')
+    .replace(/`(?:file:|[a-z]:|~)?[\\/][^`\r\n]*`(?=$|[\s,;.:)\]}])/gi, "`[REDACTED_PATH]`")
+    .replace(/'(?:file:|[a-z]:|~)?[\\/][^"\r\n]*'(?=$|[\s,;.:)\]}"`])/gi, "'[REDACTED_PATH]'")
+    .replace(/(?:\b(?:[a-z]:|file:)[\\/]|~[\\/]|(?<![\w./\\-])(?:\\|\/(?![\/\s])|(?<!:)\/\/))[^\r\n]*/gi, "[REDACTED_PATH]");
+}
 
 function scrubQuotedIdentifiersForPublic(text) {
   return text.replace(
@@ -526,7 +533,8 @@ function sanitizePayloadForPublic(value, depth = 0, keyName = "") {
     return value;
   }
   if (typeof value === "string") {
-    let s = redactHomePathsInText(redactSensitiveText(value));
+    if (PUBLIC_SAFE_PATH_KEYS.has(keyName)) return `[REDACTED_PATH:${shortOpaqueHash(value)}]`;
+    let s = redactPublicPaths(redactSensitiveText(value));
     if (keyName === "email") return maskEmail(s);
     if (PUBLIC_SAFE_USER_ID_KEYS.has(keyName)) {
       return `[REDACTED_ID:${shortOpaqueHash(s)}]`;
@@ -539,11 +547,6 @@ function sanitizePayloadForPublic(value, depth = 0, keyName = "") {
     }
     if (keyName === "file") {
       return `[REDACTED_FILE:${shortOpaqueHash(s)}]`;
-    }
-    if (PUBLIC_SAFE_PATH_KEYS.has(keyName)) {
-      const base = path.basename(s.replace(/\\/g, "/"));
-      const hasUuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(base);
-      return hasUuid ? `[REDACTED_PATH:${shortOpaqueHash(s)}]` : `[REDACTED_PATH:${base}]`;
     }
     s = scrubQuotedIdentifiersForPublic(s);
     s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmail(m));
@@ -1046,6 +1049,22 @@ async function sendAutomationRequest(server, command, timeoutMs) {
   });
 }
 
+function normalizeAccountId(value) {
+  if (typeof value === "string") return value.trim() || null;
+  return Number.isSafeInteger(value) ? String(value) : null;
+}
+
+function indexCurrentId(state) {
+  return normalizeAccountId(state?.current_id) ?? normalizeAccountId(state?.current_account_id) ??
+    normalizeAccountId(state?.currentAccountId);
+}
+
+function listMarksCurrent(account) {
+  return [account.current, account.isCurrent, account.is_current].some(
+    (flag) => flag === true || flag === 1 || (typeof flag === "string" && /^(true|1)$/i.test(flag.trim())),
+  );
+}
+
 function readCockpitCurrentAccountId(cockpitDir, platform) {
   // 1. Check unified provider_current_accounts.sqlite
   const unifiedDbPath = path.join(cockpitDir, "provider_current_accounts.sqlite");
@@ -1054,9 +1073,8 @@ function readCockpitCurrentAccountId(cockpitDir, platform) {
       const db = new DatabaseSync(unifiedDbPath, { open: true, readOnly: true });
       try {
         const row = db.prepare("SELECT account_id FROM current_refs WHERE platform = ?").get(platform);
-        if (row && typeof row.account_id === "string" && row.account_id.trim()) {
-          return { currentId: row.account_id.trim(), source: "provider_current_accounts.sqlite" };
-        }
+        const currentId = normalizeAccountId(row?.account_id);
+        if (currentId) return { currentId, source: "provider_current_accounts.sqlite" };
       } finally {
         db.close();
       }
@@ -1072,11 +1090,8 @@ function readCockpitCurrentAccountId(cockpitDir, platform) {
       try {
         const row = db.prepare("SELECT state FROM account_index_state WHERE singleton = 1").get();
         if (row && typeof row.state === "string") {
-          const st = JSON.parse(row.state);
-          const cid = st?.current_id || st?.current_account_id || st?.currentAccountId;
-          if (typeof cid === "string" && cid.trim()) {
-            return { currentId: cid.trim(), source: `${dbStem}_accounts.sqlite` };
-          }
+          const currentId = indexCurrentId(JSON.parse(row.state));
+          if (currentId) return { currentId, source: `${dbStem}_accounts.sqlite` };
         }
       } finally {
         db.close();
@@ -1089,10 +1104,8 @@ function readCockpitCurrentAccountId(cockpitDir, platform) {
   if (fs.existsSync(indexJsonPath)) {
     try {
       const parsed = readJsonFileSafely(indexJsonPath, "account index.json");
-      const cid = parsed?.current_account_id || parsed?.current_id || parsed?.currentAccountId;
-      if (typeof cid === "string" && cid.trim()) {
-        return { currentId: cid.trim(), source: `${dbStem}_accounts/index.json` };
-      }
+      const currentId = indexCurrentId(parsed);
+      if (currentId) return { currentId, source: `${dbStem}_accounts/index.json` };
     } catch {}
   }
 
@@ -1138,46 +1151,75 @@ function decodeJwtPayload(jwt) {
   }
 }
 
-function readLocalCodexIdentity() {
+function readLocalCodexAuth() {
   const authPath = path.join(resolveCodexHome(), "auth.json");
-  if (!fs.existsSync(authPath)) return null;
+  const stat = fs.lstatSync(authPath, { throwIfNoEntry: false });
+  if (!stat) return { local: null, auth: null };
+  const mtimeMs = Math.trunc(stat.mtimeMs);
   try {
     const raw = readJsonFileSafely(authPath, "Codex auth.json");
     const idClaims = decodeJwtPayload(raw?.tokens?.id_token) || {};
     const accessClaims = decodeJwtPayload(raw?.tokens?.access_token) || {};
-    const authObj = accessClaims["https://api.openai.com/auth"] || idClaims["https://api.openai.com/auth"] || {};
-    const email = typeof idClaims.email === "string" ? idClaims.email.trim().toLowerCase() : null;
+    const idAuth = idClaims["https://api.openai.com/auth"];
+    const accessAuth = accessClaims["https://api.openai.com/auth"];
+    const text = (v) => typeof v === "string" ? v.trim() || null : null;
+    const email = text(idClaims.email) || text(accessClaims["https://api.openai.com/profile"]?.email);
     const workspaceAccountId =
-      (typeof raw?.tokens?.account_id === "string" && raw.tokens.account_id.trim()) ||
-      (typeof authObj.chatgpt_account_id === "string" && authObj.chatgpt_account_id.trim()) ||
-      null;
-    const userId =
-      (typeof authObj.chatgpt_user_id === "string" && authObj.chatgpt_user_id.trim()) ||
-      (typeof authObj.user_id === "string" && authObj.user_id.trim()) ||
-      null;
-    const planType =
-      typeof authObj.chatgpt_plan_type === "string" ? authObj.chatgpt_plan_type.trim().toLowerCase() : null;
-    return {
+      text(raw?.tokens?.account_id) || text(accessAuth?.chatgpt_account_id) || text(idAuth?.chatgpt_account_id);
+    const userId = text(accessAuth?.chatgpt_user_id) || text(accessAuth?.user_id) ||
+      text(idAuth?.chatgpt_user_id) || text(idAuth?.user_id);
+    const planType = text(accessAuth?.chatgpt_plan_type) || text(idAuth?.chatgpt_plan_type);
+    const local = {
       authFile: redactHomePath(authPath),
       authMode: raw?.auth_mode ?? null,
-      email,
+      email: email?.toLowerCase() || null,
       userId,
       workspaceAccountId,
-      planType,
+      planType: planType?.toLowerCase() || null,
     };
+
+    // Only keep equality checks in the internal snapshot. Never attach credentials,
+    // session IDs or their digests to the public client identity.
+    const { tokens, last_refresh, ...other } = raw;
+    const { access_token, refresh_token, id_token, ...metadata } = tokens || {};
+    const digest = (parts) => crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+    const loginAtMs = Math.max(timestampMs(idClaims.auth_time) || 0, timestampMs(accessClaims.auth_time) || 0);
+    const lastRefreshMs = timestampMs(last_refresh) || 0;
+    // A renewed token can repeat a session ID already asserted by the other token.
+    const sessionIds = new Set([idClaims.sid, idClaims.session_id, accessClaims.sid, accessClaims.session_id]
+      .map(text).filter(Boolean));
+    const auth = {
+      mtimeMs, loginAtMs, lastRefreshMs,
+      oauth: Boolean(workspaceAccountId && (userId || local.email) && (id_token || access_token) &&
+        !raw.OPENAI_API_KEY && !raw.personal_access_token),
+      refreshedAtMs: Math.max(lastRefreshMs, loginAtMs ? timestampMs(accessClaims.iat) || 0 : 0),
+      hasId: Boolean(text(id_token)),
+      hasAccess: Boolean(text(access_token)),
+      hasRefresh: Boolean(text(refresh_token)),
+      rotation: digest([access_token, refresh_token, last_refresh, loginAtMs ? id_token : null]),
+      session: digest([
+        Object.entries(other).sort(), Object.entries(metadata).sort(), loginAtMs,
+        [...sessionIds].sort(),
+        text(idAuth?.chatgpt_account_id) || workspaceAccountId, text(accessAuth?.chatgpt_account_id) || workspaceAccountId,
+      ]),
+    };
+    return { local, auth };
   } catch {
-    return null;
+    return { local: null, auth: { mtimeMs } };
   }
 }
 
-function timestampMs(value) {
+function timestampMs(value, assumeUtc = false) {
   const raw = String(value ?? "").trim();
   let ms;
   if (/^\d+(?:\.\d+)?$/.test(raw)) {
     const n = Number(raw);
     ms = n < 1e11 ? n * 1000 : n;
-  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/i.test(raw)) {
-    ms = Date.parse(raw);
+  } else if (/^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}/.test(raw)) {
+    // SQLite datetime() writes UTC without a zone. Preserve explicit offsets.
+    const iso = raw.slice(0, 10) + "T" + raw.slice(11).replace(/z$/, "Z");
+    const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(iso);
+    ms = Date.parse(assumeUtc && !hasZone ? iso + "Z" : iso);
   }
   return Number.isFinite(ms) && ms >= 0 && ms <= 8.64e15 ? Math.trunc(ms) : null;
 }
@@ -1185,13 +1227,15 @@ function timestampMs(value) {
 function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
   const stem = platform === "antigravity_ide" ? "antigravity" : platform.replace(/-/g, "_");
   const current = readCockpitCurrentAccountId(cockpitDir, platform);
-  const local = platform === "codex" ? readLocalCodexIdentity() : null;
+  const { local, auth } = platform === "codex" ? readLocalCodexAuth() : { local: null, auth: null };
   const times = new Map();
-  function record(source, id, value) {
+  const timeSignals = new Map();
+  function record(source, id, value, signal = source) {
     const ms = timestampMs(value);
-    if (!ms) return;
     const key = `${source}:${id}`;
-    times.set(key, Math.max(times.get(key) || 0, ms));
+    if (!ms || ms <= (times.get(key) || 0)) return;
+    times.set(key, ms);
+    timeSignals.set(key, signal);
   }
   function readDb(name, inspect) {
     const file = path.join(cockpitDir, name);
@@ -1204,7 +1248,6 @@ function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
     }
   }
   let indexId = null;
-  let indexRevision = null;
   readDb(`${stem}_accounts.sqlite`, (db) => {
     const columns = db.prepare("PRAGMA table_info(summaries)").all().map((c) => c.name);
     if (columns.includes("last_used")) {
@@ -1219,11 +1262,8 @@ function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
       const row = db.prepare(`SELECT state FROM account_index_state ${where} LIMIT 1`).get();
       if (row?.state) {
         try {
-          const parsed = JSON.parse(row.state);
-          indexId = parsed?.current_id ?? null;
-          if (typeof parsed?.revision === "number" && Number.isFinite(parsed.revision)) {
-            indexRevision = parsed.revision;
-          }
+          // Quota writebacks also advance the index revision. Only the selected ID matters here.
+          indexId = indexCurrentId(JSON.parse(row.state));
         } catch {
           throw new Error("Cannot verify the Cockpit account index.");
         }
@@ -1235,57 +1275,114 @@ function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
   readDb("switch_history.sqlite", (db) => {
     const columns = db.prepare("PRAGMA table_info(history)").all().map((c) => c.name);
     if (!columns.includes("timestamp") || !columns.includes("scope")) return;
-    const seqExpr = columns.includes("sequence") ? "COALESCE(MAX(sequence), 0)" : "COALESCE(MAX(rowid), 0)";
-    // Compare seconds and milliseconds on the same scale, including mixed-version history.
-    const row = db.prepare(`
-      SELECT MAX(CASE WHEN CAST(timestamp AS REAL) < 1e11
-        THEN CAST(timestamp AS REAL) * 1000 ELSE CAST(timestamp AS REAL) END) AS latest,
-        COUNT(*) AS cnt,
-        ${seqExpr} AS maxSeq
-      FROM history WHERE lower(scope) IN (?, ?)
-    `).get(platform, stem);
-    if (row.latest > 0 && row.latest <= 8.64e15) times.set("history.timestamp:", row.latest);
-    historyCount = Number(row.cnt) || 0;
-    historyMaxSeq = Number(row.maxSeq) || 0;
+    const seqExpr = columns.includes("sequence") ? "CAST(sequence AS INTEGER)" : "rowid";
+    const history = db.prepare(`
+      SELECT timestamp, ${seqExpr} AS seq FROM history WHERE lower(trim(scope)) IN (?, ?)
+    `);
+    let latest = 0;
+    for (const row of history.iterate(platform, stem)) {
+      historyCount++;
+      historyMaxSeq = Math.max(historyMaxSeq, row.seq ?? 0);
+      latest = Math.max(latest, timestampMs(row.timestamp, true) || 0);
+    }
+    if (latest) times.set("history.timestamp:", latest);
   });
   if (accounts) {
     for (const a of accounts) {
-      for (const field of ["last_used", "lastUsed", "switchedAt"]) record(`list.${field}`, a.id, a[field]);
+      record("list.last_used", a.id, a.last_used);
+      record("list.last_used", a.id, a.lastUsed, "list.lastUsed");
+      record("list.switchedAt", a.id, a.switchedAt);
     }
   }
-  if (platform === "codex") {
-    const stat = fs.lstatSync(path.join(resolveCodexHome(), "auth.json"), { throwIfNoEntry: false });
-    if (stat?.isFile()) times.set("auth.mtimeMs:", stat.mtimeMs);
-  }
-  const latestMs = Math.max(0, ...times.values());
   return {
     current: !current.currentId && indexId ? { currentId: indexId, source: `${stem}_accounts.sqlite` } : current,
-    indexId, indexRevision, historyCount, historyMaxSeq, local, times,
-    listCurrent: accounts?.filter((a) => a.current || a.isCurrent).map((a) => String(a.id)).sort(),
-    latestSwitchAtIso: latestMs ? new Date(latestMs).toISOString() : undefined,
+    indexId, historyCount, historyMaxSeq, local, auth, times, timeSignals,
+    listCurrent: accounts?.filter(listMarksCurrent).map((a) => normalizeAccountId(a.id)).sort(),
+    latestSwitchAtIso: latestActivityIso(times, auth?.mtimeMs),
   };
 }
 
-function switchActivitySignals(activity, baseline, observedAtMs) {
+function latestActivityIso(times, authTime = 0) {
+  const latestMs = Math.max(authTime, ...times.values());
+  return latestMs ? new Date(latestMs).toISOString() : undefined;
+}
+
+function hasCurrentId(activity, id) {
+  return id && (activity.current.currentId === id || activity.indexId === id ||
+    (activity.listCurrent?.length === 1 && activity.listCurrent[0] === id));
+}
+
+function isCodexRenewal(activity, baseline, opts) {
+  const { auth, local } = activity;
+  if (!auth?.oauth) return false;
+  if (baseline) {
+    return baseline.auth?.oauth && baseline.auth.session === auth.session &&
+      JSON.stringify(baseline.local) === JSON.stringify(local) &&
+      !credentialsRegressed(baseline.auth, auth) && baseline.auth.rotation !== auth.rotation;
+  }
+  // Before startup there is no earlier token snapshot. Require a matching
+  // observed source and a refresh timestamp consistent with this file write.
+  const sameSource = opts.fromWorkspaceId
+    ? local.workspaceAccountId.toLowerCase() === opts.fromWorkspaceId.toLowerCase()
+    : opts.fromAccountId && opts.fromAccountId === activity.current.currentId;
+  // JWT auth_time has only second precision. A login in the observation
+  // second could have happened after the read began.
+  const observedSecond = Math.floor(opts.observedAtMs / 1000) * 1000;
+  return sameSource && (!opts.fromEmail || opts.fromEmail === local.email) &&
+    auth.loginAtMs < observedSecond && auth.refreshedAtMs >= observedSecond &&
+    Math.abs(auth.mtimeMs - auth.refreshedAtMs) < 1000;
+}
+
+function credentialsRegressed(before, after) {
+  if (!before) return false;
+  if ((before.hasId && !after?.hasId) || (before.hasAccess && !after?.hasAccess) ||
+      (before.hasRefresh && !after?.hasRefresh)) return true;
+  // Compare persisted refresh times within one session. A newer access-token
+  // iat must not conceal a rollback. Other sessions have independent clocks.
+  return before.session === after?.session && before.lastRefreshMs > after?.lastRefreshMs;
+}
+
+function switchActivitySignals(activity, baseline, opts) {
   const signals = new Set();
+  const { observedAtMs } = opts;
+  const { auth } = activity;
+  if (auth && (baseline ? auth.mtimeMs !== baseline.auth?.mtimeMs : auth.mtimeMs > observedAtMs) &&
+      !isCodexRenewal(activity, baseline, opts)) signals.add("auth.mtimeMs");
+  if (baseline?.auth?.session && auth?.session && baseline.auth.session !== auth.session) signals.add("auth.session");
+  if (credentialsRegressed(baseline?.auth, auth)) signals.add("identity_unverified");
+  const observedSecond = Math.floor(observedAtMs / 1000) * 1000;
   for (const [key, ms] of activity.times) {
-    // A whole-second timestamp is the start of that second. Equal-second reads are not newer.
+    // The first List has no List baseline. Later snapshots may backfill old
+    // timestamps or change the spelling of the same field.
+    const source = key.slice(0, key.indexOf(":"));
+    const comparable = baseline && (baseline.listCurrent || !source.startsWith("list."));
     const previous = baseline?.times.get(key);
-    const comparable = baseline && (baseline.listCurrent || !key.startsWith("list."));
-    if (ms > observedAtMs || (comparable && ms > (previous ?? 0))) signals.add(key.split(":")[0]);
+    if (ms <= (previous ?? 0)) continue;
+    // A known timestamp advancing is independent of the caller's clock. For a
+    // missing/default prior value, only count evidence in the observation window.
+    if (ms > observedAtMs || previous > 0 || (comparable && ms >= observedSecond)) {
+      signals.add(activity.timeSignals.get(key) ?? source);
+    }
   }
   if (baseline) {
-    if (baseline.current.currentId !== activity.current.currentId || baseline.indexId !== activity.indexId) {
-      signals.add("current_id");
+    // Some versions populate an optional marker from another source during List.
+    // Never suppress a change between two different positive IDs, even if another source lags.
+    function changedId(before, after) {
+      if (before === after) return false;
+      if (!before) return !hasCurrentId(baseline, after);
+      if (!after) return !hasCurrentId(activity, before);
+      return true;
     }
-    if (baseline.indexRevision !== null && activity.indexRevision !== null && baseline.indexRevision !== activity.indexRevision) {
-      signals.add("index.revision");
+    if (changedId(baseline.current.currentId, activity.current.currentId) || changedId(baseline.indexId, activity.indexId)) {
+      signals.add("current_id");
     }
     if (activity.historyCount > baseline.historyCount || activity.historyMaxSeq > baseline.historyMaxSeq) {
       signals.add("history.sequence");
     }
-    if (baseline.listCurrent && JSON.stringify(baseline.listCurrent) !== JSON.stringify(activity.listCurrent)) {
-      signals.add("list.current");
+    const before = baseline.listCurrent;
+    const after = activity.listCurrent;
+    if (before && after && JSON.stringify(before) !== JSON.stringify(after)) {
+      if (before.length > 1 || after.length > 1 || changedId(before[0], after[0])) signals.add("list.current");
     }
     if (JSON.stringify(baseline.local) !== JSON.stringify(activity.local)) signals.add("client_identity");
   }
@@ -2132,6 +2229,23 @@ function inspectMcpTurnLogState(fileInfo) {
   };
 }
 
+function matchingProcessNames(probe, names, windows) {
+  if (probe.error) throw probe.error;
+  if (probe.status !== 0 || !probe.stdout.trim()) throw new Error("Process list command failed.");
+  const found = [];
+  for (const line of probe.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const match = windows ? /^"([^"]+)","(\d+)"/.exec(line) : /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match) throw new Error("Unexpected process list format.");
+    const pid = Number(match[windows ? 2 : 1]);
+    // Only this CLI and its own tasklist/ps are known to be part of the probe.
+    if (pid === process.pid || pid === probe.pid) continue;
+    const name = path.basename(match[windows ? 1 : 2].trim()).toLowerCase();
+    if (names.has(name) || names.has(name.replace(/\.exe$/i, ""))) found.push(name);
+  }
+  return found;
+}
+
 async function checkActiveSessions(opts) {
   const cutoffMs = Date.now() - opts.activeWindowSec * 1000;
   const runningSessions = [];
@@ -2369,21 +2483,11 @@ async function checkActiveSessions(opts) {
   if (opts.processNames.size > 0) {
     sourcesChecked.push(`process_list:${[...opts.processNames].join(",")}`);
     try {
-      const rawOut =
-        process.platform === "win32"
-          ? execFileSync("tasklist", ["/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 5_000 })
-          : execFileSync("ps", ["-eo", "comm="], { encoding: "utf8", timeout: 5_000 });
-      for (const line of rawOut.split(/\r?\n/)) {
-        const clean = line.replace(/^"|"$/g, "").split('","')[0].trim().toLowerCase();
-        if (!clean) continue;
-        const base = clean.replace(/\.exe$/i, "");
-        if (opts.processNames.has(clean) || opts.processNames.has(base)) {
-          runningSessions.push({
-            source: "os_process",
-            id: clean,
-            state: "running",
-          });
-        }
+      const windows = process.platform === "win32";
+      const probe = spawnSync(windows ? "tasklist" : "ps", windows ? ["/FO", "CSV", "/NH"] : ["-eo", "pid=,comm="],
+        { encoding: "utf8", timeout: 5_000, windowsHide: true });
+      for (const id of matchingProcessNames(probe, opts.processNames, windows)) {
+        runningSessions.push({ source: "os_process", id, state: "running" });
       }
     } catch (err) {
       probeErrors.push(`Process enumeration failed: ${redactSensitiveText(err?.message || String(err))}`);
@@ -2415,28 +2519,40 @@ async function checkActiveSessions(opts) {
   };
 }
 
+function compatibleIdentity(row, local) {
+  return (!local.userId || !row.providerUserId || row.providerUserId === local.userId) &&
+    (!local.email || !row.email || row.email === local.email) &&
+    (!local.planType || !row.plan || row.plan === normalizePlan(local.planType));
+}
+
+function workspaceMatches(rows, local) {
+  if (!local?.workspaceAccountId) return [];
+  const ws = local.workspaceAccountId.toLowerCase();
+  // Missing email is compatible, but never competes with an exact pair.
+  const matches = rows.filter((r) => r.workspaceAccountId?.toLowerCase() === ws && compatibleIdentity(r, local));
+  const exact = local.email ? matches.filter((r) => r.email === local.email) : [];
+  return exact.length ? exact : matches;
+}
+
+function workspaceRow(rows, local) {
+  const matches = workspaceMatches(rows, local);
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function resolveRowByLocalCodex(rows, localCodex) {
   if (!localCodex) return null;
-  if (localCodex.workspaceAccountId) {
-    const wsLower = localCodex.workspaceAccountId.toLowerCase();
-    const byWs = rows.filter(
-      (r) => typeof r.workspaceAccountId === "string" && r.workspaceAccountId.toLowerCase() === wsLower,
-    );
-    if (byWs.length === 1) return byWs[0];
-    if (byWs.length > 1) return null;
-  }
-  const localPlan = normalizePlan(localCodex.planType);
+  const matched = workspaceRow(rows, localCodex);
+  if (matched) return matched;
+  const possible = rows.filter((r) => compatibleIdentity(r, localCodex) &&
+    (!localCodex.workspaceAccountId || !r.workspaceAccountId ||
+      r.workspaceAccountId.toLowerCase() === localCodex.workspaceAccountId.toLowerCase()));
   if (localCodex.userId) {
-    const byUserAndPlan = rows.filter(
-      (r) => r.providerUserId === localCodex.userId && (!localPlan || !r.plan || r.plan === localPlan),
-    );
+    const byUserAndPlan = possible.filter((r) => r.providerUserId === localCodex.userId);
     if (byUserAndPlan.length === 1) return byUserAndPlan[0];
     if (byUserAndPlan.length > 1) return null;
   }
   if (localCodex.email) {
-    const byEmailAndPlan = rows.filter(
-      (r) => r.email === localCodex.email && (!localPlan || !r.plan || r.plan === localPlan),
-    );
+    const byEmailAndPlan = possible.filter((r) => r.email === localCodex.email);
     if (byEmailAndPlan.length === 1) return byEmailAndPlan[0];
     if (byEmailAndPlan.length > 1) return null;
   }
@@ -2446,7 +2562,7 @@ function resolveRowByLocalCodex(rows, localCodex) {
 async function peekCurrentAccountRiskForGate1(server, opts) {
   const nowSec = Math.floor(Date.now() / 1000);
   const cockpitCurrent = readCockpitCurrentAccountId(server.cockpitDir, opts.platform);
-  const localCodex = opts.platform === "codex" ? readLocalCodexIdentity() : null;
+  const localCodex = opts.platform === "codex" ? readLocalCodexAuth().local : null;
   const codexSummaries = opts.platform === "codex" ? readCodexSqliteSummaries(server.cockpitDir) : new Map();
   let targetId = cockpitCurrent.currentId || "";
   let listCurrentAcct = null;
@@ -2454,9 +2570,9 @@ async function peekCurrentAccountRiskForGate1(server, opts) {
     const rawList = await callCockpitAutomation(server, { operation: "list", platform: opts.platform }, opts.timeoutMs);
     const accounts = Array.isArray(rawList) ? rawList : rawList?.accounts ?? [];
     listCurrentAcct = targetId
-      ? accounts.find((a) => a.id === targetId) || null
-      : accounts.find((a) => a.current || a.isCurrent) || null;
-    if (!targetId) targetId = listCurrentAcct?.id || "";
+      ? accounts.find((a) => normalizeAccountId(a.id) === targetId) || null
+      : accounts.find(listMarksCurrent) || null;
+    if (!targetId) targetId = normalizeAccountId(listCurrentAcct?.id) || "";
   }
   if (!targetId) {
     return { status: "unknown", reason: "current_account_unidentified", localCodex };
@@ -2621,7 +2737,11 @@ async function readAccountSnapshot(server, opts) {
     { operation: "list", platform: opts.platform },
     opts.timeoutMs,
   );
-  const accounts = Array.isArray(rawList) ? rawList : rawList?.accounts ?? [];
+  const accounts = (Array.isArray(rawList) ? rawList : rawList?.accounts ?? []).map((acct) => {
+    const id = normalizeAccountId(acct.id);
+    if (!id) throw new Error("Cannot verify a Cockpit account without an ID.");
+    return { ...acct, id };
+  });
   const activity = readPlatformSwitchActivity(server.cockpitDir, opts.platform, accounts);
   const cockpitCurrent = activity.current;
   const localCodex = activity.local;
@@ -2632,7 +2752,7 @@ async function readAccountSnapshot(server, opts) {
     const email = String(acct.email || "").trim().toLowerCase() || null;
     const label = String(acct.name || acct.label || email || acct.id).trim();
     const isIndexCurrent = Boolean(cockpitCurrent.currentId && acct.id === cockpitCurrent.currentId);
-    const isListCurrent = Boolean(acct.current || acct.isCurrent);
+    const isListCurrent = listMarksCurrent(acct);
     const isCockpitCurrent = cockpitCurrent.currentId ? isIndexCurrent : isListCurrent;
 
     const workspaceAccountId =
@@ -2659,29 +2779,14 @@ async function readAccountSnapshot(server, opts) {
   let externalClientMismatch = false;
   let localMatchedRow = null;
   if (localCodex && currentRow) {
-    const positiveWsRow = localCodex.workspaceAccountId
-      ? (() => {
-          const wsLower = localCodex.workspaceAccountId.toLowerCase();
-          const hits = rows.filter(
-            (r) => typeof r.workspaceAccountId === "string" && r.workspaceAccountId.toLowerCase() === wsLower,
-          );
-          return hits.length === 1 ? hits[0] : null;
-        })()
-      : null;
-    const emailMismatch = Boolean(localCodex.email && currentRow.email && localCodex.email !== currentRow.email);
-    const planMismatch = Boolean(
-      localCodex.planType && currentRow.plan && normalizePlan(localCodex.planType) !== currentRow.plan,
-    );
-    const userMismatch = Boolean(
-      localCodex.userId && currentRow.providerUserId && localCodex.userId !== currentRow.providerUserId,
-    );
+    const positiveWsRow = workspaceRow(rows, localCodex);
     const wsMismatch = Boolean(
       (localCodex.workspaceAccountId &&
         currentRow.workspaceAccountId &&
         localCodex.workspaceAccountId.toLowerCase() !== currentRow.workspaceAccountId.toLowerCase()) ||
         (positiveWsRow && positiveWsRow.id !== currentRow.id),
     );
-    externalClientMismatch = emailMismatch || planMismatch || userMismatch || wsMismatch;
+    externalClientMismatch = !compatibleIdentity(currentRow, localCodex) || wsMismatch;
     if (externalClientMismatch) {
       localMatchedRow = positiveWsRow || resolveRowByLocalCodex(rows, localCodex);
     }
@@ -2783,11 +2888,12 @@ function resolveSourceRow(opts, rows) {
     return rows.find((row) => String(row.id).toLowerCase() === opts.fromAccountId.toLowerCase()) ?? null;
   }
   if (opts.fromWorkspaceId) {
-    const matches = rows.filter((row) => row.workspaceAccountId?.toLowerCase() === opts.fromWorkspaceId.toLowerCase());
+    const matches = workspaceMatches(rows, { workspaceAccountId: opts.fromWorkspaceId, email: opts.fromEmail });
     if (matches.length) return matches.length === 1 ? matches[0] : null;
   }
   if (opts.fromEmail) {
-    const matches = rows.filter((row) => row.email?.toLowerCase() === opts.fromEmail.toLowerCase());
+    const matches = rows.filter((row) => row.email?.toLowerCase() === opts.fromEmail.toLowerCase() &&
+      (!opts.fromWorkspaceId || !row.workspaceAccountId));
     if (matches.length === 1) return matches[0];
   }
   return null;
@@ -2925,29 +3031,36 @@ function detectExternalSwitch(opts, statusSnap) {
     }
   }
 
-  const localPlan = normalizePlan(local?.planType);
-  const positiveWorkspaceMatchRow = local?.workspaceAccountId
-    ? (() => {
-        const wsLower = local.workspaceAccountId.toLowerCase();
-        const matches = statusSnap.rows.filter(
-          (r) => typeof r.workspaceAccountId === "string" && r.workspaceAccountId.toLowerCase() === wsLower,
-        );
-        return matches.length === 1 ? matches[0] : null;
-      })()
-    : null;
+  const positiveWorkspaceMatchRow = workspaceRow(statusSnap.rows, local);
   const sameIdentityAllRows =
     local && (local.email || local.userId)
-      ? statusSnap.rows.filter((r) => {
-          const userMatches = !local.userId || !r.providerUserId || r.providerUserId === local.userId;
-          const emailMatches = !local.email || !r.email || r.email === local.email;
-          const planMatches = !localPlan || !r.plan || r.plan === localPlan;
-          return userMatches && emailMatches && planMatches;
-        })
+      ? statusSnap.rows.filter((r) => compatibleIdentity(r, local))
       : [];
   const sameIdentityNonFromRows = sameIdentityAllRows.filter((r) => !fromRow || r.id !== fromRow.id);
+  const wsSourceAmbiguous = Boolean(
+    !opts.fromAccountId &&
+      opts.fromWorkspaceId &&
+      workspaceMatches(statusSnap.rows, { workspaceAccountId: opts.fromWorkspaceId, email: opts.fromEmail }).length > 1,
+  );
+  const emailSourceAmbiguous = Boolean(
+    opts.currentExhausted &&
+      !opts.fromAccountId &&
+      !fromRow &&
+      opts.fromEmail &&
+      statusSnap.rows.filter(
+        (row) =>
+          row.email?.toLowerCase() === opts.fromEmail.toLowerCase() &&
+          (!opts.fromWorkspaceId || !row.workspaceAccountId),
+      ).length > 1,
+  );
 
   return {
     switchedExternally: reasons.length > 0,
+    sourceUnverified: Boolean(
+      (opts.currentExhausted && statusSnap.rows.length && !cur && !fromRow) ||
+        wsSourceAmbiguous ||
+        emailSourceAmbiguous,
+    ),
     clientDiffersFromCockpit,
     reverseWorkspaceConflict,
     workspaceStillMatchesFrom,
@@ -2982,20 +3095,22 @@ function resolveActiveRow(snap, ext) {
 
 async function observeSwitch(server, opts, start, snap, desktopInstances, contended = false) {
   const latest = await readAccountSnapshot(server, opts);
-  const postSnapSignals = switchActivitySignals(latest.activity, snap.activity, Infinity);
-  const signals = switchActivitySignals(start, null, opts.observedAtMs);
-  for (const signal of switchActivitySignals(snap.activity, start, opts.observedAtMs)) signals.add(signal);
+  const postSnapSignals = switchActivitySignals(latest.activity, snap.activity, opts);
+  const signals = switchActivitySignals(start, null, opts);
+  for (const signal of switchActivitySignals(snap.activity, start, opts)) signals.add(signal);
   for (const signal of postSnapSignals) signals.add(signal);
   if (contended) signals.add("platform_lock");
   const ext = detectExternalSwitch(opts, latest);
-  if (ext.switchedExternally || detectExternalSwitch(opts, snap).switchedExternally) signals.add("source_identity");
+  const original = detectExternalSwitch(opts, snap);
+  if (ext.switchedExternally || original.switchedExternally) signals.add("source_identity");
   const active = resolveActiveRow(latest, ext);
   const lostIdentity = [start.local, snap.localClientIdentity].some((prior) =>
     prior && (!latest.localClientIdentity || ["workspaceAccountId", "userId", "email", "planType"].some(
       (key) => prior[key] && !latest.localClientIdentity[key],
     )),
   );
-  const ambiguous = lostIdentity || (!active && (ext.sameIdentityAllCount > 1 || latest.rows.some((r) => r.current)));
+  const ambiguous = lostIdentity || signals.has("identity_unverified") || original.sourceUnverified || ext.sourceUnverified ||
+    (!active && (ext.sameIdentityAllCount > 1 || latest.rows.some((r) => r.current)));
   if (ambiguous) signals.add("identity_unverified");
   if (!signals.size) return null;
 
@@ -3010,7 +3125,8 @@ async function observeSwitch(server, opts, start, snap, desktopInstances, conten
     currentAccount = { ...row, ...quota };
   }
   const verified = !ambiguous && Boolean(active);
-  const switchConfirmed = [...signals].some((s) => s !== "platform_lock" && s !== "identity_unverified");
+  // An unexplained write warrants a pause, but cannot override client-reported exhaustion.
+  const switchConfirmed = [...signals].some((s) => !["platform_lock", "auth.mtimeMs", "identity_unverified"].includes(s));
   const ok = verified && switchConfirmed && currentAccount.usable === true;
   const reason = !verified ? "external_identity_mismatch" : ok ? "already_switched_externally" : "external_switch_detected";
   const hint = ok ? buildPostSwitchSyncHint(opts.platform, null, { stale: Boolean(currentAccount.summaryStale) }) : null;
@@ -3020,7 +3136,8 @@ async function observeSwitch(server, opts, start, snap, desktopInstances, conten
     switchDetected: {
       observedAtIso: new Date(opts.observedAtMs).toISOString(),
       detectedAtIso: new Date().toISOString(),
-      latestSwitchAtIso: latest.activity.latestSwitchAtIso,
+      latestSwitchAtIso: signals.has("auth.mtimeMs") || signals.has("auth.session") || signals.has("client_identity")
+        ? latest.activity.latestSwitchAtIso : latestActivityIso(latest.activity.times),
       signals: [...signals],
     },
     currentAccount,
@@ -3032,7 +3149,7 @@ async function observeSwitch(server, opts, start, snap, desktopInstances, conten
       ? opts.dryRun ? { onSuccessfulSwitch: `External switch already active. ${hint}` } : { postSwitchSyncHint: hint }
       : { remediation: verified
           ? (!switchConfirmed
-              ? "Switch lock contention occurred without a confirmed healthy external switch. Observe the live limits and pause before retrying."
+              ? "No external switch was confirmed. Verify the active identity and live limits before retrying."
               : "The account changed and usable included quota was not confirmed. Observe the live limits and pause for a decision. Do not switch again or use Credits.")
           : "The active identity is ambiguous. Verify the client and workspace read-only. Do not overwrite credentials or resume automatically." }),
   };
@@ -4865,9 +4982,9 @@ async function main() {
       writeBoundedJson(result, opts.maxChars, result.ok ? 0 : 1);
       return true;
     }
-    const changed = ext.switchedExternally || switchActivitySignals(startActivity, null, opts.observedAtMs).size > 0 ||
-      switchActivitySignals(snap.activity, startActivity, opts.observedAtMs).size > 0;
-    if (changed || (!rawCurrent && (snap.currentAccount || ext.sameIdentityAllCount > 1))) {
+    const changed = ext.switchedExternally || switchActivitySignals(startActivity, null, opts).size > 0 ||
+      switchActivitySignals(snap.activity, startActivity, opts).size > 0;
+    if (changed || ext.sourceUnverified || (!rawCurrent && (snap.currentAccount || ext.sameIdentityAllCount > 1))) {
       if (await checkActivity()) return;
     }
 
@@ -5204,6 +5321,7 @@ export {
   isCliOrDaemonProcess,
   isValidSwitchReceipt,
   loadPlatformStatus,
+  matchingProcessNames,
   observeSwitch,
   rankCandidates,
   readPlatformSwitchActivity,
@@ -5234,8 +5352,7 @@ function isDirectCliRun() {
 
 if (isDirectCliRun()) {
   main().catch((err) => {
-    const rawMsg = redactSensitiveText(err?.message || String(err));
-    process.stderr.write(`[ERROR] ${GLOBAL_PUBLIC_SAFE ? redactHomePathsInText(rawMsg) : rawMsg}\n`);
+    process.stderr.write(`[ERROR] ${diagnosticText(err?.message || String(err))}\n`);
     process.exit(1);
   });
 }

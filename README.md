@@ -43,7 +43,7 @@ node --check scripts/cockpit_switch.mjs
 node tests/test_credit_guards.mjs
 ```
 
-若宿主自保护阻断切号用例，可用 `node tests/test_credit_guards.mjs --transport-only` 单独验证目录链接、连接兼容性、按需刷新、切号记录与多进程互斥。
+若宿主自保护阻断切号用例，可用 `node tests/test_credit_guards.mjs --transport-only` 验证目录链接、连接兼容性、配额回写、同号续期、切号记录、排空与多进程互斥。定向测试在隔离的 Codex 数据上验证只读观察逻辑，通过模拟服务上的 Grok 账号池验证完整写入流程。
 
 ## 安装为 Agent Skill
 
@@ -86,7 +86,7 @@ node scripts/cockpit_switch.mjs status --platform codex --public-safe
 
 `--observed-at` 接受 Unix 秒、毫秒或 ISO 时间，可复用 `waiting_quota` 触发时间或已有 `status` / `drain-check` 的 `observedAtIso`。缺失时省略该参数，以脚本启动时刻与来源身份兜底。
 
-同平台切号在写盘前持锁复核。检测到手动或其他对话切号时，保留当前登录并返回 `switchDetected` 与 `currentAccount` 的实时配额。`already_switched_externally` 表示已核实可用。`external_switch_detected` 或 `external_identity_mismatch` 表示应暂停观察并等待决定，禁止自动覆写。详见[切号观察与互斥](references/protocol-and-quotas.md#切号观察与互斥)。
+同平台切号在写盘前持锁复核。配额回写递增的索引版本和可识别的同号 OAuth 续期不触发切号告警。若期间切到别的账号又切回，脚本仍会根据切号记录停止覆写，返回 `switchDetected` 与可定位的 `currentAccount` 实时配额。`already_switched_externally` 表示已核实可用。遇到 `external_switch_detected` 或 `external_identity_mismatch` 时暂停派发并等待决定。详见[切号观察与互斥](references/protocol-and-quotas.md#切号观察与互斥)。
 
 ## 许可证（License）
 

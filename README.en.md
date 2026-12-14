@@ -29,7 +29,7 @@ An Agent Skill and zero-dependency Node.js CLI built on the local loopback WebSo
 - **Node.js Version**: **Node.js 22.13.0+** (the script imports built-in `node:sqlite` at top level, which requires no experimental flag starting in `22.13.0`; Node.js 22.13+ LTS or 24+ is recommended). Zero third-party npm dependencies.
 - **Cockpit-Tools Service**: Live status queries and account switching require a locally running `Cockpit-Tools` instance (`~/.cockpit_tools/server.json`, `automation_version === 1`).
 - **No Mandatory MCP Dependency**: The core CLI works standalone without any private MCP bridge. If your host provides a persistent session bridge, see [Optional Persistent Bridge Adapters](references/drain-and-recovery.md#可选持久化桥接适配).
-- **Desktop Instances & Privacy**: Running `switch --allow-switch` may terminate and relaunch the default desktop client of the target platform. Default output redacts common credentials and auth headers while keeping local diagnostic account identifiers; **pass `--public-safe` whenever sharing logs externally or filing public issues** to mask emails, local home paths, and personal IDs.
+- **Desktop Instances & Privacy**. Running `switch --allow-switch` may terminate and relaunch the default desktop client of the target platform. Default output redacts common credentials and auth headers while keeping local diagnostic account identifiers. **Pass `--public-safe` whenever sharing logs externally or filing public issues** to mask emails, personal IDs, and absolute paths, including paths outside the home directory in quota errors and standard error output.
 
 ## Clone & Run Tests
 
@@ -43,7 +43,7 @@ node --check scripts/cockpit_switch.mjs
 node tests/test_credit_guards.mjs
 ```
 
-If caller-host protection blocks the switch tests, run `node tests/test_credit_guards.mjs --transport-only` to check directory links, connection handling, on-demand refreshes, switch history, and cross-process locking.
+If caller-host protection blocks the switch tests, run `node tests/test_credit_guards.mjs --transport-only` to check directory links, connection handling, quota writebacks, token renewal, switch history, session checks, and cross-process locking. This suite exercises read-only detection with isolated Codex data and the full switch request with a simulated Grok account pool.
 
 ## Install as an Agent Skill
 
@@ -86,7 +86,7 @@ node scripts/cockpit_switch.mjs status --platform codex --public-safe
 
 `--observed-at` accepts Unix seconds, milliseconds, or an ISO timestamp. Reuse the time of the `waiting_quota` event or the `observedAtIso` from an existing `status` or `drain-check` result. Omit the flag if unavailable. The CLI then uses its start time and the source identity.
 
-Before writing, the CLI acquires a per-platform lock and checks for intervening switches. If a person or another session switched accounts, the CLI preserves the active login and returns `switchDetected` and live quota in `currentAccount`. `already_switched_externally` confirms usable quota. For `external_switch_detected` or `external_identity_mismatch`, pause for review and a decision. Do not switch again automatically. See [switch detection and locking](references/protocol-and-quotas.md#切号观察与互斥).
+Before writing, the CLI acquires a per-platform lock and checks for intervening switches. It ignores index revisions caused by quota writes and recognizable OAuth renewals for the same account. Evidence of a switch still stops the write, even if the user switched back. The CLI preserves the active login and returns `switchDetected` and live quota in `currentAccount` when available. `already_switched_externally` confirms usable quota. For `external_switch_detected` or `external_identity_mismatch`, pause for review and a decision. Do not switch again automatically. See [switch detection and locking](references/protocol-and-quotas.md#切号观察与互斥).
 
 ## License
 
