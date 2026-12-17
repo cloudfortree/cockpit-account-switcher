@@ -20,6 +20,7 @@ import {
   loadPlatformStatus,
   matchingProcessNames,
   observeSwitch,
+  peekCurrentAccountRiskForGate1,
   readPlatformSwitchActivity,
   redactSensitiveText,
   sanitizePayloadForPublic,
@@ -2328,10 +2329,26 @@ async function testSwitchGuards() {
     };
     scenario.liveQuotas = { c: quota(0) };
     const changed = await run("--to", "b");
-    assertObserved(changed, "external_switch_detected", "c");
+    // Index moved to c while List still claims a is current -> fail closed as mismatch without writing.
+    assertObserved(changed, "external_identity_mismatch", "c");
     assert.equal(changed.json.currentAccount.primaryRemainingPercent, 0);
     assert.ok(changed.json.switchDetected.signals.includes("current_id"));
+    assert.ok(changed.json.switchDetected.signals.includes("identity_unverified"));
     assert.equal(commandTrace.filter((cmd) => cmd === "quota:c").length, 2);
+
+    // Without a conflicting List current marker, an index-only move to exhausted c reports external_switch_detected.
+    reset();
+    delete scenario.accounts[0].current;
+    index.prepare("UPDATE account_index_state SET state = ?").run(JSON.stringify({ current_id: "a" }));
+    scenario.onCommand = (cmd) => {
+      if (cmd.operation === "quota" && cmd.refresh && cmd.accountId === "b") {
+        index.prepare("UPDATE account_index_state SET state = ?").run(JSON.stringify({ current_id: "c" }));
+      }
+    };
+    scenario.liveQuotas = { c: quota(0) };
+    const indexOnly = await run("--to", "b");
+    assertObserved(indexOnly, "external_switch_detected", "c");
+    assert.ok(indexOnly.json.switchDetected.signals.includes("current_id"));
   } finally {
     index.close();
     fs.unlinkSync(dbPath);
@@ -2909,6 +2926,765 @@ async function testPublicPaths() {
   console.log("PASS Test 68: Public JSON, quota errors and stderr mask absolute paths outside home, default diagnostics remain intact");
 }
 
+// Test 69: A dual-plan source may be ambiguous even when the active account is unique.
+async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
+  const previousHome = process.env.CODEX_HOME;
+  const authPath = path.join(codexHome, "auth.json");
+  const observed = now - 30;
+  const client = { cockpitDir: cockpitHome, wsPort: port, authToken: "test-tok" };
+  const base = {
+    platform: "codex", subcommand: "switch", observedAtMs: observed * 1000,
+    strategy: "nearest-deadline", timeoutMs: 3000, currentExhausted: true,
+    fromEmail: "DuAl@example.com", fromWorkspaceId: "WS-PLUS",
+  };
+  const plus = { email: "dual@example.com", planType: "Plus", userId: "user-dual", workspaceAccountId: "ws-plus" };
+  const other = { email: "OTHER@example.com", planType: "team", userId: "user-other", workspaceAccountId: "ws-other" };
+  const setAuth = (identity, when = observed - 60) => {
+    writeLocalCodexAuth(codexHome, identity);
+    fs.utimesSync(authPath, when, when);
+  };
+  const quota = (kind, platform = "codex") => buildSampleQuotaForPlatform(platform, kind, now);
+  const reset = (platform = "codex") => {
+    commandTrace = [];
+    scenario = {
+      accounts: [
+        { id: "dual_team", email: "dual@example.com", plan: "TEAM", current: false },
+        { id: "dual_plus", email: "DUAL@example.com", plan: " plus ", current: false },
+        { id: "other", email: "other@example.com", plan: "team", current: true },
+      ],
+      quotas: {
+        dual_team: quota("healthy", platform),
+        dual_plus: quota("exhausted", platform),
+        other: quota("healthy", platform),
+      },
+    };
+    return scenario.accounts;
+  };
+  const observe = async (extra = {}, afterRefresh) => {
+    const opts = { ...base, ...extra };
+    const start = readPlatformSwitchActivity(cockpitHome, "codex");
+    const snap = await loadPlatformStatus(client, opts);
+    afterRefresh?.(snap);
+    const result = await observeSwitch(client, opts, start, snap, {});
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+    return result;
+  };
+  const mismatch = async (extra) => {
+    const result = await observe(extra);
+    assert.equal(result?.reason, "external_identity_mismatch", JSON.stringify(extra));
+    assert.equal(result.ok, false);
+    assert.ok(result.switchDetected.signals.includes("identity_unverified"));
+    assert.match(result.remediation, /read-only.*continue/i);
+    assert.equal(result.postSwitchSyncHint, undefined);
+    return result;
+  };
+  process.env.CODEX_HOME = codexHome;
+  try {
+    const [team, source, active] = reset();
+    setAuth(other, observed + 5);
+    const cross = await observe();
+    assert.equal(cross.reason, "already_switched_externally");
+    assert.equal(cross.currentAccount.id, "other");
+    assert.ok(!cross.switchDetected.signals.includes("identity_unverified"));
+    assert.equal((await observe({ fromAccountId: "DUAL_PLUS" })).ok, true);
+    for (const fromAccountId of ["other", "USER-OTHER", "ws-other"]) await mismatch({ fromAccountId });
+
+    // Use the live response, including stale flags. Armed fallback alone does not consume Credits.
+    for (const kind of ["exhausted", "credit_only", "empty"]) {
+      scenario.liveQuotas = { other: quota(kind) };
+      const blocked = await observe();
+      assert.equal(blocked.reason, "external_switch_detected", kind);
+      assert.equal(blocked.currentAccount.usable, false);
+      assert.match(blocked.remediation, /read-only.*continue.*Credits/i);
+    }
+    const healthy = quota("healthy");
+    healthy.data.credits = { hasCredits: true, balance: "20" };
+    healthy.data.summaryStale = true;
+    scenario.liveQuotas = { other: healthy };
+    const stale = await observe();
+    assert.equal(stale.reason, "already_switched_externally");
+    assert.equal(stale.currentAccount.extraCredits.autoFallbackRisk, true);
+    assert.equal(stale.currentAccount.extraCredits.burnRiskActive, false);
+    assert.ok(stale.staleQuotaNote && stale.creditGuardNote);
+    assert.match(stale.postSwitchSyncHint, /verify live client identity.*read-only/i);
+    delete scenario.liveQuotas;
+
+    // The new identity must be unique, marked current, and consistent with auth.
+    const second = { ...active, id: "other_2", current: false };
+    scenario.accounts.push(second);
+    scenario.quotas.other_2 = quota("exhausted");
+    for (const plan of ["Team", null, "  "]) {
+      second.plan = plan;
+      await mismatch();
+    }
+    second.plan = "plus";
+    assert.equal((await observe()).reason, "already_switched_externally");
+    active.plan = null;
+    await mismatch(); // A different known plan cannot identify a row with a missing plan.
+    active.plan = "team";
+    scenario.accounts.pop();
+    active.current = false;
+    assert.equal((await mismatch()).currentAccount.current, false);
+    await mismatch({ fromAccountId: "dual_plus", fromWorkspaceId: undefined });
+    team.current = true;
+    assert.equal((await mismatch()).currentAccount.id, "other", "report localMatchedRow for diagnostics");
+    await mismatch({ fromPlan: "plus" });
+    await mismatch({ fromAccountId: "dual_plus" });
+    active.current = true;
+    active.workspaceAccountId = "ws-other";
+    await mismatch(); // Even a positive UUID cannot override multiple current markers.
+    team.current = false;
+    delete active.workspaceAccountId;
+    for (const workspaceAccountId of [undefined, "ws-plus"]) {
+      setAuth({ ...other, workspaceAccountId });
+      await mismatch();
+      await mismatch({ fromPlan: "plus" });
+    }
+    clearLocalCodexAuth(codexHome);
+    await mismatch();
+    setAuth(other);
+    team.workspaceAccountId = source.workspaceAccountId = "ws-plus";
+    await mismatch({ fromPlan: "plus" });
+    delete team.workspaceAccountId;
+    delete source.workspaceAccountId;
+
+    // Same-email moves require proof of the old plan. Never borrow the destination plan.
+    active.current = false;
+    team.current = true;
+    setAuth({ ...plus, planType: "team", workspaceAccountId: "ws-team" });
+    const same = await observe({ fromPlan: "pLuS" });
+    assert.equal(same.reason, "already_switched_externally");
+    assert.equal(same.currentAccount.id, "dual_team");
+    await mismatch();
+    await mismatch({ fromPlan: "unknown-plan" });
+    setAuth({ ...plus, planType: "team", workspaceAccountId: undefined });
+    await mismatch({ fromPlan: "plus" });
+
+    team.current = false;
+    source.current = true;
+    setAuth(plus);
+    assert.equal(await observe(), null, "matching workspace and email allow the local plan fallback");
+    await mismatch({ fromWorkspaceId: undefined });
+    await mismatch({ fromPlan: "team" });
+    await mismatch({ fromAccountId: "dual_plus", fromPlan: "team" });
+    for (const plan of [null, "", "   ", "PLUS"]) {
+      team.plan = plan;
+      await mismatch({ fromPlan: "plus" });
+    }
+    team.plan = "team";
+    source.plan = null;
+    await mismatch({ fromPlan: "plus" }); // A lone unknown plan is not a positive match.
+    source.plan = "plus";
+
+    // Change during refresh, then return to A. Neither leg may trigger a write or reuse B's quota.
+    const moved = await observe({}, () => {
+      source.current = false;
+      active.current = true;
+      setAuth(other);
+    });
+    assert.equal(moved.reason, "already_switched_externally");
+    assert.equal(moved.currentAccount.id, "other");
+    const back = await observe({}, () => {
+      active.current = false;
+      source.current = true;
+      setAuth(plus);
+    });
+    assert.equal(back.ok, false);
+    assert.equal(back.currentAccount.id, "dual_plus");
+    assert.equal(back.currentAccount.usable, false);
+    assert.ok(back.switchDetected.signals.includes("client_identity"));
+
+    // A -> B -> A in a single observation. B's live quota returns after the switch back.
+    const bounced = await observe({}, () => {
+      source.current = false;
+      active.current = true;
+      setAuth(other);
+      scenario.onCommand = (cmd) => {
+        if (cmd.refresh && cmd.accountId === active.id) {
+          active.current = false;
+          source.current = true;
+          setAuth(plus);
+        }
+      };
+    });
+    delete scenario.onCommand;
+    assert.equal(bounced.reason, "external_identity_mismatch");
+    assert.equal(bounced.localClientIdentity.workspaceAccountId, plus.workspaceAccountId);
+    assert.equal(bounced.currentAccount, null, "no verified quota for the final identity");
+    assert.equal(bounced.postSwitchSyncHint, undefined);
+
+    // Startup renewal must corroborate an explicitly observed plan, including when claims are missing.
+    for (const planType of ["pLuS", "team", undefined]) {
+      setAuth({ ...plus, planType }, observed + 2);
+      const auth = JSON.parse(fs.readFileSync(authPath, "utf8"));
+      auth.last_refresh = new Date((observed + 2) * 1000).toISOString();
+      fs.writeFileSync(authPath, JSON.stringify(auth));
+      fs.utimesSync(authPath, observed + 2, observed + 2);
+      const renewal = await observe({ fromPlan: "PLUS" });
+      if (planType === "pLuS") assert.equal(renewal, null);
+      else assert.ok(renewal.switchDetected.signals.includes("auth.mtimeMs"));
+    }
+
+    // Mid-run same-session OAuth renewal on the newly switched account must not be rejected by old --from-plan.
+    reset();
+    const makeJwt = (payload) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+    const writeOauth = (accessTag, mtimeSec, identity = other) => {
+      const claims = {
+        email: identity.email, auth_time: observed - 600, sid: "sid-other-1",
+        "https://api.openai.com/auth": {
+          chatgpt_account_id: identity.workspaceAccountId,
+          chatgpt_user_id: identity.userId,
+          chatgpt_plan_type: identity.planType,
+        },
+      };
+      fs.writeFileSync(authPath, JSON.stringify({
+        auth_mode: "chatgpt",
+        last_refresh: new Date(mtimeSec * 1000).toISOString(),
+        tokens: {
+          id_token: makeJwt(claims),
+          access_token: makeJwt({ ...claims, jti: accessTag, iat: mtimeSec }),
+          refresh_token: "rt-other-1",
+          account_id: identity.workspaceAccountId,
+        },
+      }));
+      fs.utimesSync(authPath, mtimeSec, mtimeSec);
+    };
+    writeOauth("tok-1", observed - 10);
+    let rotated = false;
+    const midRenewal = await observe({ fromPlan: "plus" }, (snap) => {
+      snap.liveQuotas.delete("other");
+      scenario.onCommand = (cmd) => {
+        if (cmd.refresh && cmd.accountId === "other" && !rotated) {
+          rotated = true;
+          writeOauth("tok-2", observed + 3);
+        }
+      };
+    });
+    assert.equal(rotated, true);
+    assert.equal(midRenewal.ok, true);
+    assert.equal(midRenewal.reason, "already_switched_externally");
+
+    // P1-2: Same-email local match without UUID mapping cannot pass when Cockpit marks a third account current.
+    reset();
+    setAuth({ email: "dual@example.com", planType: "team", userId: "user-dual", workspaceAccountId: "ws-team" }, observed + 4);
+    const sameEmailThirdCurrent = await observe({ fromPlan: "plus" });
+    assert.equal(sameEmailThirdCurrent.ok, false);
+    assert.equal(sameEmailThirdCurrent.reason, "external_identity_mismatch");
+    assert.equal(sameEmailThirdCurrent.currentAccount?.id, "dual_team");
+
+    // P1-2 variant: Even with a single remaining row for the observed email, a plan mismatch against --from-plan
+    // must still fail closed when Cockpit marks another account current.
+    scenario.accounts = scenario.accounts.filter((a) => a.id !== "dual_plus");
+    const sameEmailPlanOnly = await observe({ fromPlan: "plus" });
+    assert.equal(sameEmailPlanOnly.ok, false);
+    assert.equal(sameEmailPlanOnly.reason, "external_identity_mismatch");
+
+    // P1-3: Exact (workspace, email) conflict or duplicate with a different plan must block fallback to an unmapped row.
+    for (const duplicate of [false, true]) {
+      const [, , otherRow] = reset();
+      if (duplicate) otherRow.workspaceAccountId = other.workspaceAccountId;
+      scenario.accounts.push({
+        id: "other_conflict", email: other.email, plan: "plus",
+        workspaceAccountId: other.workspaceAccountId, current: false,
+      });
+      scenario.quotas.other_conflict = quota("exhausted");
+      setAuth(other, observed + 4);
+      const exactConflict = await observe();
+      assert.equal(exactConflict.ok, false, String(duplicate));
+      assert.equal(exactConflict.reason, "external_identity_mismatch", String(duplicate));
+    }
+
+    // Platforms without local auth can rely on a sole, unambiguous Cockpit current marker.
+    const [gTeam, gPlus, gOther] = reset("grok");
+    const grok = (...args) => runCli([
+      "switch", "--platform", "grok", "--ignore-running", "--from-email", base.fromEmail,
+      "--current-exhausted", "--public-safe", "--max-chars", "512", ...args,
+    ], envBase);
+    const external = await grok("--allow-switch");
+    assert.equal(external.code, 0, external.raw);
+    assert.equal(external.json.reason, "already_switched_externally");
+    assert.equal(external.json.switched, false);
+    assert.ok(external.json.postSwitchSyncHint && external.stdout.length <= 512);
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+    scenario.quotas.other.status = "stale";
+    const preview = await grok("--dry-run");
+    assert.equal(preview.code, 0, preview.raw);
+    assert.equal(preview.json.reason, "already_switched_externally");
+    assert.equal(preview.json.summaryStale, true);
+    assert.match(preview.json.onSuccessfulSwitch, /external switch.*read-only/i);
+    assert.doesNotMatch(preview.json.onSuccessfulSwitch, /--allow-switch/);
+    assert.ok(preview.stdout.length <= 512);
+    gTeam.current = true;
+    const multi = await grok("--allow-switch");
+    assert.equal(multi.json.reason, "external_identity_mismatch");
+    assert.ok(multi.stdout.length <= 512);
+    assert.match(multi.json.remediation, /read-only.*continue.*do not re-switch/i);
+    gTeam.current = false;
+    scenario.quotas.other = quota("exhausted", "grok");
+    const spent = await grok("--allow-switch");
+    assert.equal(spent.json.reason, "external_switch_detected");
+    assert.ok(spent.stdout.length <= 512);
+    assert.match(spent.json.remediation, /read-only.*continue.*Credits/i);
+
+    // With no current marker, refresh and exclude the plan-identified source on both paths.
+    // P2-1: Give dual_plus a strictly earlier reset so it would win if exclusion were dropped.
+    gOther.current = false;
+    scenario.quotas.dual_plus = { status: "available", updatedAt: now, data: { remainingPercent: 80, resetAt: now + 60 } };
+    const refreshed = [];
+    scenario.onCommand = (cmd) => { if (cmd.refresh) refreshed.push(cmd.accountId); };
+    const explicit = await grok("--from-plan=PLUS", "--to", gPlus.id, "--allow-switch");
+    assert.equal(explicit.json.reason, "explicit_target_unusable");
+    const auto = await grok("--from-plan", " Plus ", "--dry-run");
+    assert.equal(auto.json.targetId, sanitizePayloadForPublic({ id: gTeam.id }).id);
+    assert.doesNotMatch(auto.raw, /dual_team|dual_plus|@example/i);
+    assert.equal(refreshed.filter((id) => id === gPlus.id).length, 2);
+    const invalid = await grok("--from-plan", "private-plan", "--allow-switch");
+    assert.equal(invalid.json.reason, "external_identity_mismatch");
+    assert.doesNotMatch(invalid.raw, /private-plan|dual@example/i);
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+
+    for (const args of [["--from-plan", "   "], ["--from-plan="], ["--from-plan", "--from-email=hidden-id"]]) {
+      const bad = await grok(...args, "--dry-run");
+      assert.equal(bad.code, 1);
+      assert.match(bad.stderr, /(Empty|Missing) value for --from-plan/);
+      assert.doesNotMatch(bad.stderr, /hidden-id/);
+    }
+    assert.doesNotMatch(sanitizePayloadForPublic(
+      "Active plan 'private-a' differs from --from-plan 'private-b'. Account 'private-c'."
+    ), /private-/);
+    // P1-5 (Round 2): Closing quote followed by CJK punctuation, CJK text, '!', or double quotes must still redact,
+    // while keeping embedded apostrophes intact and not swallowing adjacent quoted identifiers.
+    const scrubbedCjk = sanitizePayloadForPublic(
+      "account 'codex_priv_1'，请重试；account 'codex_priv_2'! workspace 'Owner's PrivSpace'，workspace=\"Double Priv\"；account 'codex_priv_3'请重试 account 'priv_a' and account 'priv_b'"
+    );
+    assert.doesNotMatch(scrubbedCjk, /codex_priv_|PrivSpace|Double Priv|priv_a|priv_b/);
+    assert.match(scrubbedCjk, /，请重试；.*! .*'，workspace="\[REDACTED_REF:[0-9a-f]+\]"；.*请重试 .* and account '\[REDACTED_REF:[0-9a-f]+\]'/);
+    // P1-4 (Round 3): Possessives, embedded apostrophes, plural possessives, and multiline quoted IDs must redact.
+    const poss = sanitizePayloadForPublic("account 'codex_priv_1's quota");
+    assert.doesNotMatch(poss, /codex_priv_1/);
+    assert.match(poss, /\[REDACTED_REF:[0-9a-f]+\]'s quota/);
+    const pluralPoss = sanitizePayloadForPublic("workspace 'Designers' Private Project'");
+    assert.doesNotMatch(pluralPoss, /Designers|Private Project/);
+    const multiApos = sanitizePayloadForPublic("workspace 'Alice's Bob's Secret'");
+    assert.doesNotMatch(multiApos, /Alice|Bob|Secret/);
+    const multiline = sanitizePayloadForPublic("Target --to 'priv_line_1\npriv_line_2' not found on platform 'codex'.");
+    assert.doesNotMatch(multiline, /priv_line_1|priv_line_2/);
+    assert.match(multiline, /not found on platform 'codex'\./);
+    const cliMultiline = await grok("--to", "priv_cli_1\npriv_cli_2", "--dry-run");
+    assert.equal(cliMultiline.code, 1);
+    assert.doesNotMatch(cliMultiline.stderr, /priv_cli_1|priv_cli_2/);
+    // P1-4 (Round 4): Nested quote containing a keyword prefix and plural possessive followed by contraction ("isn't").
+    const nestedKeyword = sanitizePayloadForPublic("workspace 'Team Plan \"Plus\" for Alice' not found.");
+    assert.doesNotMatch(nestedKeyword, /Team Plan|for Alice/);
+    assert.match(nestedKeyword, /not found\.$/);
+    const pluralContraction = sanitizePayloadForPublic("workspace 'Designers' Private Project' isn't available.");
+    assert.doesNotMatch(pluralContraction, /Designers|Private Project/);
+    assert.match(pluralContraction, /isn't available\.$/);
+    const doublePlural = sanitizePayloadForPublic("workspace 'Designers' and Engineers' Private Project'");
+    assert.doesNotMatch(doublePlural, /Designers|Engineers|Private Project/);
+    const escapedDouble = sanitizePayloadForPublic('workspace "Team\\"Secret\\"Name" not found.');
+    assert.doesNotMatch(escapedDouble, /Secret|Name/);
+    assert.match(escapedDouble, /^workspace "\[REDACTED_REF:[0-9a-f]+\]" not found\.$/);
+    const unterminatedPair = sanitizePayloadForPublic("account 'priv_1' and account 'priv_2");
+    assert.doesNotMatch(unterminatedPair, /priv_1|priv_2/);
+    // P1 (Round 5): Adjacent quoted fields starting with opening brackets or punctuation must not be mistaken for closing quotes.
+    for (const sample of [
+      "account 'codex_priv_1' cannot read workspace '[Acme] Finance's quota.",
+      "account 'codex_priv_1' cannot read workspace '(Acme) Finance's quota.",
+      "account 'codex_priv_1' cannot read workspace '，Acme Finance's quota.",
+      "account 'codex_priv_1' cannot read workspace '[Acme] Finance' ok.",
+    ]) {
+      const cleaned = sanitizePayloadForPublic(sample);
+      assert.doesNotMatch(cleaned, /codex_priv_1|Acme|Finance/, sample);
+    }
+
+    // A GUI switch can still be in progress. A rejected automation request is never replayed.
+    scenario.switchError = new Error("operation_failed " + "x".repeat(600));
+    const rejected = await grok("--from-plan", "plus", "--allow-switch");
+    assert.equal(rejected.code, 1);
+    assert.equal(rejected.json.reason, "switch_receipt_unconfirmed");
+    assert.ok(rejected.stdout.length <= 512);
+    assert.match(rejected.json.remediation, /do not retry.*write outcome.*read-only/i);
+    assert.deepEqual(commandTrace.filter((c) => c.startsWith("switch:")), ["switch:dual_team"]);
+
+    // P1-4: priorQuota must not be reused when the same Cockpit ID changes plan/email/workspace between snap and latest.
+    {
+      const [, , grokOther] = reset("grok");
+      clearLocalCodexAuth(codexHome);
+      const gOpts = {
+        platform: "grok", subcommand: "switch", observedAtMs: observed * 1000,
+        strategy: "nearest-deadline", timeoutMs: 3000, fromEmail: base.fromEmail, currentExhausted: true,
+      };
+      const start = readPlatformSwitchActivity(cockpitHome, "grok");
+      const snap = await loadPlatformStatus(client, gOpts);
+      const beforeRequery = commandTrace.filter((c) => c === "quota:other").length;
+      grokOther.plan = "plus";
+      scenario.quotas.other = quota("exhausted", "grok");
+      const requery = await observeSwitch(client, gOpts, start, snap, {});
+      assert.equal(requery.ok, false);
+      assert.equal(requery.reason, "external_identity_mismatch");
+      assert.ok(requery.switchDetected.signals.includes("identity_unverified"));
+      assert.equal(requery.currentAccount.usable, false);
+      assert.equal(commandTrace.filter((c) => c === "quota:other").length, beforeRequery + 1);
+
+      // P1-4 (Round 2) + P2-3 (Round 3): Distinct emails on every row so emailSourceAmbiguous cannot mask mutation.
+      commandTrace = [];
+      scenario = {
+        accounts: [
+          { id: "src_row", email: "src@example.com", plan: "plus", current: true },
+          { id: "tgt_row", email: "tgt@example.com", plan: "team", current: false },
+          { id: "idle_row", email: "idle@example.com", plan: "free", current: false },
+        ],
+        quotas: {
+          src_row: quota("healthy", "grok"),
+          tgt_row: quota("healthy", "grok"),
+          idle_row: quota("exhausted", "grok"),
+        },
+      };
+      const sameOpts = {
+        platform: "grok", subcommand: "switch", observedAtMs: observed * 1000,
+        strategy: "nearest-deadline", timeoutMs: 3000, fromEmail: "src@example.com",
+      };
+      const sameStart = readPlatformSwitchActivity(cockpitHome, "grok");
+      const sameSnap = await loadPlatformStatus(client, sameOpts);
+      // Control: unchanged row identity returns null (allowed to proceed).
+      assert.equal(await observeSwitch(client, sameOpts, sameStart, sameSnap, {}, false, scenario.accounts[1]), null);
+      // Mutate current row plan without any other signal -> mismatch + fresh quota re-query.
+      const beforeSame = commandTrace.filter((c) => c === "quota:src_row").length;
+      scenario.accounts[0].plan = "team";
+      const sameMutated = await observeSwitch(client, sameOpts, sameStart, sameSnap, {});
+      assert.ok(sameMutated, "same-ID plan change without other signals must not return null");
+      assert.equal(sameMutated.ok, false);
+      assert.equal(sameMutated.reason, "external_identity_mismatch");
+      assert.ok(sameMutated.switchDetected.signals.includes("source_identity"));
+      assert.ok(sameMutated.switchDetected.signals.includes("identity_unverified"));
+      assert.equal(commandTrace.filter((c) => c === "quota:src_row").length, beforeSame + 1);
+
+      // P2-1 + P2-3 (Round 3): Mutate target row plan to an independent plan ('pro') while current row stays unchanged.
+      // Verify both --dry-run and pre-write --allow-switch block, signal source_identity, re-query current quota, and issue 0 writes.
+      for (const modeFlag of ["--dry-run", "--allow-switch"]) {
+        commandTrace = [];
+        let listCalls = 0;
+        let srcQuotaCalls = 0;
+        scenario = {
+          accounts: [
+            { id: "src_row", email: "src@example.com", plan: "plus", current: true },
+            { id: "tgt_row", email: "tgt@example.com", plan: "team", current: false },
+          ],
+          quotas: {
+            src_row: quota("exhausted", "grok"),
+            tgt_row: quota("healthy", "grok"),
+          },
+          onCommand(cmd) {
+            if (cmd.operation === "list") {
+              listCalls++;
+              if (listCalls >= 2) scenario.accounts[1].plan = "pro";
+            }
+            if (cmd.operation === "quota" && cmd.refresh && cmd.accountId === "src_row") srcQuotaCalls++;
+          },
+        };
+        const targetMutated = await runCli([
+          "switch", "--platform", "grok", "--ignore-running", "--from-email", "src@example.com",
+          "--from-plan", "plus", "--current-exhausted", modeFlag,
+        ], envBase);
+        assert.equal(targetMutated.code, 1, modeFlag);
+        assert.equal(targetMutated.json.reason, "external_identity_mismatch", modeFlag);
+        assert.ok(targetMutated.json.switchDetected.signals.includes("source_identity"), modeFlag);
+        assert.ok(srcQuotaCalls >= 2, `target identity change must re-query current row quota (${modeFlag})`);
+        assert.ok(!commandTrace.some((c) => c.startsWith("switch:")), modeFlag);
+      }
+
+      // P1-2 (Round 3): Active row located via local auth (no current marker) loses its email on recheck -> must block.
+      commandTrace = [];
+      scenario = {
+        accounts: [
+          { id: "act_a", email: "acta@example.com", plan: "plus", current: false },
+          { id: "act_b", email: "actb@example.com", plan: "team", current: false },
+        ],
+        quotas: { act_a: quota("exhausted"), act_b: quota("healthy") },
+      };
+      setAuth({ email: "acta@example.com", planType: "plus", userId: "u-acta", workspaceAccountId: "ws-acta" });
+      const lostOpts = {
+        platform: "codex", subcommand: "switch", observedAtMs: observed * 1000,
+        strategy: "nearest-deadline", timeoutMs: 3000,
+        fromAccountId: "act_a", fromEmail: "acta@example.com", fromWorkspaceId: "ws-acta", fromPlan: "plus",
+      };
+      const lostStart = readPlatformSwitchActivity(cockpitHome, "codex");
+      const lostSnap = await loadPlatformStatus(client, lostOpts);
+      assert.equal(await observeSwitch(client, lostOpts, lostStart, lostSnap, {}), null);
+      scenario.accounts[0].email = null;
+      const lostObs = await observeSwitch(client, lostOpts, lostStart, lostSnap, {});
+      assert.ok(lostObs, "losing email mapping on previously located active row must not return null");
+      assert.equal(lostObs.ok, false);
+      assert.equal(lostObs.reason, "external_identity_mismatch");
+      assert.ok(lostObs.switchDetected.signals.includes("identity_unverified"));
+
+      // P1-2 (Round 4): Source row (no local auth, no current marker) loses its workspaceAccountId while --from-plan keeps same ID.
+      clearLocalCodexAuth(codexHome);
+      commandTrace = [];
+      scenario = {
+        accounts: [
+          { id: "src_a", email: "same@example.com", plan: "plus", workspaceAccountId: "ws-w", current: false },
+          { id: "src_b", email: "same@example.com", plan: "team", current: false },
+        ],
+        quotas: { src_a: quota("exhausted"), src_b: quota("healthy") },
+      };
+      const wsLossOpts = {
+        platform: "codex", subcommand: "switch", observedAtMs: observed * 1000,
+        strategy: "nearest-deadline", timeoutMs: 3000,
+        fromEmail: "same@example.com", fromWorkspaceId: "ws-w", fromPlan: "plus", currentExhausted: true,
+      };
+      const wsLossStart = readPlatformSwitchActivity(cockpitHome, "codex");
+      const wsLossSnap = await loadPlatformStatus(client, wsLossOpts);
+      assert.equal(await observeSwitch(client, wsLossOpts, wsLossStart, wsLossSnap, {}), null);
+      delete scenario.accounts[0].workspaceAccountId;
+      const wsLossObs = await observeSwitch(client, wsLossOpts, wsLossStart, wsLossSnap, {});
+      assert.ok(wsLossObs, "source row losing UUID mapping under --from-plan must not return null");
+      assert.equal(wsLossObs.ok, false);
+      assert.equal(wsLossObs.reason, "external_identity_mismatch");
+      assert.ok(wsLossObs.switchDetected.signals.includes("source_identity"));
+      assert.ok(wsLossObs.switchDetected.signals.includes("identity_unverified"));
+    }
+
+    // Gate 1 cannot attribute Credit risk to a different plan, even with a populated index.
+    const index = path.join(cockpitHome, "codex_accounts.sqlite");
+    const db = new DatabaseSync(index);
+    try {
+      db.exec(`CREATE TABLE account_index_state(singleton INTEGER, state TEXT);
+        INSERT INTO account_index_state VALUES (1, '{"current_id":"other"}');`);
+      reset();
+      clearLocalCodexAuth(codexHome);
+      scenario.quotas.other = quota("credit_only");
+      for (const [plan, risk] of [["TEAM", "armed"], ["plus", "unknown"]]) {
+        const gate = await peekCurrentAccountRiskForGate1(client, { platform: "codex", fromPlan: plan, timeoutMs: 3000 });
+        assert.equal(gate.status, risk);
+      }
+      assert.deepEqual(commandTrace.filter((c) => c.startsWith("quota:")), ["quota:other"]);
+
+      // P1-1: Static disagreement between SQLite index and List current marker blocks writes and returns Gate 1 unknown.
+      db.exec(`UPDATE account_index_state SET state = '{"current_id":"dual_plus"}';`);
+      const [tRow, pRow, oRow] = reset();
+      tRow.current = true;
+      pRow.current = false;
+      oRow.current = false;
+      setAuth(plus);
+      const conflictObs = await observe();
+      assert.ok(conflictObs, "index vs List current conflict must not return null");
+      assert.equal(conflictObs.ok, false);
+      assert.equal(conflictObs.reason, "external_identity_mismatch");
+      commandTrace = [];
+      const conflictGate = await peekCurrentAccountRiskForGate1(client, { platform: "codex", timeoutMs: 3000 });
+      assert.equal(conflictGate.status, "unknown");
+      assert.equal(commandTrace.filter((c) => c.startsWith("quota:")).length, 0);
+
+      // Unified provider_current_accounts.sqlite disagreeing with platform account_index_state also blocks.
+      const unified = path.join(cockpitHome, "provider_current_accounts.sqlite");
+      const udb = new DatabaseSync(unified);
+      const indexJsonDir = path.join(cockpitHome, "codex_accounts");
+      try {
+        udb.exec(`CREATE TABLE current_refs(platform TEXT, account_id TEXT);
+          INSERT INTO current_refs VALUES ('codex', 'dual_team');`);
+        tRow.current = false;
+        const unifiedObs = await observe();
+        assert.ok(unifiedObs);
+        assert.equal(unifiedObs.ok, false);
+        assert.equal(unifiedObs.reason, "external_identity_mismatch");
+
+        // P1-1 (Round 2): Unified SQLite vs platform index.json conflict when platform SQLite has no current_id.
+        udb.exec(`UPDATE current_refs SET account_id = 'dual_plus';`);
+        db.exec(`UPDATE account_index_state SET state = '{}';`);
+        fs.mkdirSync(indexJsonDir, { recursive: true });
+        fs.writeFileSync(path.join(indexJsonDir, "index.json"), JSON.stringify({ current_id: "dual_team" }));
+        pRow.current = true;
+        const jsonConflict = await observe();
+        assert.ok(jsonConflict, "unified SQLite vs index.json conflict must block");
+        assert.equal(jsonConflict.ok, false);
+        assert.equal(jsonConflict.reason, "external_identity_mismatch");
+        const jsonGate = await peekCurrentAccountRiskForGate1(client, { platform: "codex", timeoutMs: 3000 });
+        assert.equal(jsonGate.status, "unknown");
+      } finally {
+        fs.rmSync(indexJsonDir, { recursive: true, force: true });
+        udb.close();
+        fs.rmSync(unified, { force: true });
+      }
+
+      // P1-2 (Round 2): Non-empty current_id not present in list rows blocks even when --from-plan resolves a source.
+      db.exec(`UPDATE account_index_state SET state = '{"current_id":"missing_c"}';`);
+      const [mTeam, mPlus] = reset();
+      scenario.accounts = [mTeam, mPlus];
+      mTeam.current = false;
+      mPlus.current = false;
+      for (const withAuth of [false, true]) {
+        if (withAuth) setAuth(plus);
+        else clearLocalCodexAuth(codexHome);
+        const missingObs = await observe({ fromPlan: "plus" });
+        assert.ok(missingObs, `missing current row must block (withAuth=${withAuth})`);
+        assert.equal(missingObs.ok, false);
+        assert.equal(missingObs.reason, "external_identity_mismatch");
+        const missingGate = await peekCurrentAccountRiskForGate1(client, { platform: "codex", fromPlan: "plus", timeoutMs: 3000 });
+        assert.equal(missingGate.status, "unknown");
+      }
+
+      // P2-1 (Round 2): Case-only distinct account IDs between index and List are treated as distinct, not merged.
+      db.exec(`UPDATE account_index_state SET state = '{"current_id":"AcctA"}';`);
+      clearLocalCodexAuth(codexHome);
+      commandTrace = [];
+      scenario = {
+        accounts: [
+          { id: "accta", email: "lower@example.com", plan: "plus", current: true },
+          { id: "AcctA", email: "upper@example.com", plan: "plus", current: false },
+        ],
+        quotas: { accta: quota("exhausted"), AcctA: quota("exhausted") },
+      };
+      const caseOpts = {
+        platform: "codex", subcommand: "switch", observedAtMs: observed * 1000,
+        strategy: "nearest-deadline", timeoutMs: 3000, fromEmail: "upper@example.com",
+      };
+      const caseStart = readPlatformSwitchActivity(cockpitHome, "codex");
+      const caseSnap = await loadPlatformStatus(client, caseOpts);
+      const caseObs = await observeSwitch(client, caseOpts, caseStart, caseSnap, {});
+      assert.ok(caseObs, "case-only differing current IDs must block");
+      assert.equal(caseObs.ok, false);
+      assert.equal(caseObs.reason, "external_identity_mismatch");
+
+      // P1-3 (Round 2): Local plan fallback rejects conflicting known providerUserId on the matched source row.
+      db.exec(`DELETE FROM account_index_state;
+        CREATE TABLE summaries(account_id TEXT, plan_type TEXT, provider_user_id TEXT);
+        INSERT INTO summaries VALUES ('dual_plus', 'plus', 'user-different');`);
+      const [uTeam, uPlus] = reset();
+      scenario.accounts = [uTeam, uPlus];
+      uTeam.current = false;
+      uPlus.current = false;
+      setAuth(plus);
+      const userConflict = await observe();
+      assert.ok(userConflict, "conflicting providerUserId on local-plan source must block");
+      assert.equal(userConflict.ok, false);
+      assert.equal(userConflict.reason, "external_identity_mismatch");
+
+      // P1-1 (Round 3): Explicit --from-plan without a local workspace UUID still rejects known providerUserId conflict.
+      setAuth({ email: "dual@example.com", planType: "plus", userId: "user-dual", workspaceAccountId: null });
+      const noWsUserConflict = await observe({ fromWorkspaceId: "", fromPlan: "plus" });
+      assert.ok(noWsUserConflict, "explicit --from-plan without UUID must still reject providerUserId conflict");
+      assert.equal(noWsUserConflict.ok, false);
+      assert.equal(noWsUserConflict.reason, "external_identity_mismatch");
+      // P1-1 (Round 4): Missing local email (with matching plan/UUID or null UUID) must still reject providerUserId conflict.
+      setAuth({ email: null, planType: "plus", userId: "user-dual", workspaceAccountId: null });
+      const noEmailUserConflict = await observe({ fromWorkspaceId: "", fromPlan: "plus" });
+      assert.ok(noEmailUserConflict, "missing local email must still reject providerUserId conflict");
+      assert.equal(noEmailUserConflict.ok, false);
+      assert.equal(noEmailUserConflict.reason, "external_identity_mismatch");
+      // Cross-email switch remains isolated from old source providerUserId.
+      const [, , uOther] = reset();
+      uOther.current = true;
+      setAuth(other, observed + 5);
+      const crossIsolated = await observe({ fromPlan: "plus" });
+      assert.equal(crossIsolated.ok, true);
+      assert.equal(crossIsolated.reason, "already_switched_externally");
+
+      // Cockpit ChatGPT wrapper plan names (e.g. chatgptplusplan) normalize to match auth.json/CLI plan names (plus).
+      db.exec(`DELETE FROM summaries;`);
+      const [nTeam, nPlus, nOther] = reset();
+      nTeam.current = false;
+      nPlus.current = true;
+      nPlus.plan = "chatgptplusplan";
+      nOther.current = false;
+      setAuth(plus);
+      assert.equal(await observe({ fromPlan: "plus" }), null);
+      nPlus.plan = "chatgpt_pro_plan";
+      const proMismatch = await observe({ fromPlan: "plus" });
+      assert.ok(proMismatch);
+      assert.equal(proMismatch.reason, "external_identity_mismatch");
+
+      // P2-2 (Round 3): Platform SQLite account_index_state without singleton column must not fall back to stale index.json.
+      db.exec(`DROP TABLE account_index_state;
+        CREATE TABLE account_index_state(state TEXT);
+        INSERT INTO account_index_state VALUES ('{"current_id":"dual_plus"}');`);
+      fs.mkdirSync(indexJsonDir, { recursive: true });
+      try {
+        fs.writeFileSync(path.join(indexJsonDir, "index.json"), JSON.stringify({ current_id: "dual_team" }));
+        nPlus.plan = "plus";
+        setAuth(plus);
+        assert.equal(await observe({ fromPlan: "plus" }), null);
+      } finally {
+        fs.rmSync(indexJsonDir, { recursive: true, force: true });
+      }
+
+      // P1-3 (Round 3): Unreadable/corrupt provider_current_accounts.sqlite must block writes and return Gate 1 unknown.
+      fs.writeFileSync(unified, "not-a-valid-sqlite-database");
+      try {
+        setAuth(plus);
+        const corruptObs = await observe({ fromPlan: "plus" });
+        assert.ok(corruptObs, "unreadable unified index must not return null");
+        assert.equal(corruptObs.ok, false);
+        assert.equal(corruptObs.reason, "external_identity_mismatch");
+        const corruptGate = await peekCurrentAccountRiskForGate1(client, { platform: "codex", fromPlan: "plus", timeoutMs: 3000 });
+        assert.equal(corruptGate.status, "unknown");
+
+        // P1-3 (Round 4): Unified index read error ONLY on the startup snapshot (recovered before snap/latest) still blocks.
+        const startOnlyOpts = { ...base, fromPlan: "plus" };
+        const startErr = readPlatformSwitchActivity(cockpitHome, "codex");
+        assert.equal(startErr.current.readError, true);
+        fs.rmSync(unified, { force: true });
+        const recoveredSnap = await loadPlatformStatus(client, startOnlyOpts);
+        assert.equal(recoveredSnap.activity.current.readError, false);
+        const startErrObs = await observeSwitch(client, startOnlyOpts, startErr, recoveredSnap, {});
+        assert.ok(startErrObs, "startup-only unified index readError must not return null");
+        assert.equal(startErrObs.ok, false);
+        assert.equal(startErrObs.reason, "external_identity_mismatch");
+        assert.ok(startErrObs.switchDetected.signals.includes("identity_unverified"));
+      } finally {
+        fs.rmSync(unified, { force: true });
+      }
+    } finally {
+      db.close();
+      fs.rmSync(index, { force: true });
+    }
+
+    // The real Codex CLI remains subject to caller-host protection.
+    if (includeCodexCli) {
+      const [teamRow, plusRow, otherRow] = reset();
+      const codex = (...args) => runCli([
+        "switch", "--platform", "codex", "--observed-at", String(observed),
+        "--from-email", base.fromEmail, "--from-workspace-id", base.fromWorkspaceId,
+        "--current-exhausted", "--no-restart-instances", "--allow-switch", ...args,
+      ], envBase);
+      setAuth(other, observed + 5);
+      const external = await codex();
+      assert.equal(external.code, 0, external.raw);
+      assert.equal(external.json.reason, "already_switched_externally");
+      assert.equal(external.json.switched, false);
+      assert.equal(external.json.currentAccount.id, otherRow.id);
+
+      plusRow.current = true;
+      otherRow.current = false;
+      scenario.quotas.other = quota("exhausted");
+      // Make dual_plus strictly earlier than dual_team so --current-exhausted exclusion is required to pick dual_team.
+      scenario.quotas.dual_plus = {
+        status: "available", updatedAt: now,
+        data: { hourly: { remainingPercent: 80, resetAt: now + 60 }, weekly: { remainingPercent: 90, resetAt: now + 86400 } },
+      };
+      setAuth(plus);
+      const stay = await codex();
+      assert.equal(stay.code, 0, stay.raw);
+      assert.equal(stay.json.targetAccount.id, teamRow.id);
+      assert.deepEqual(commandTrace.filter((c) => c.startsWith("switch:")), ["switch:dual_team"]);
+
+      commandTrace = [];
+      teamRow.current = true;
+      plusRow.current = false;
+      const reverse = await codex();
+      assert.equal(reverse.code, 1, reverse.raw);
+      assert.equal(reverse.json.reason, "external_identity_mismatch");
+      assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+    }
+  } finally {
+    clearLocalCodexAuth(codexHome);
+    if (previousHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousHome;
+  }
+  console.log("PASS Test 69: Plan-aware source checks, external switches, compact recovery and one-shot writes");
+}
+
 try {
   const transportOnly = process.argv.includes("--transport-only");
   if (!transportOnly) await testCreditGuards();
@@ -2922,7 +3698,8 @@ try {
   await testActivityComparisons();
   await testDrainProcesses();
   await testPublicPaths();
-  console.log(transportOnly ? "\nAll 28 targeted tests passed." : "\nAll 68 regression tests passed.");
+  await testDualPlanAndCrossEmailSwitch(!transportOnly);
+  console.log(transportOnly ? "\nAll 29 targeted tests passed." : "\nAll 69 regression tests passed.");
 } finally {
   for (const dir of denyDirsToRestore) {
     try {

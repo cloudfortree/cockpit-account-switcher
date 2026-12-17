@@ -84,9 +84,13 @@ node scripts/cockpit_switch.mjs switch --platform codex \
 node scripts/cockpit_switch.mjs status --platform codex --public-safe
 ```
 
-`--observed-at` 接受 Unix 秒、毫秒或 ISO 时间，可复用 `waiting_quota` 触发时间或已有 `status` / `drain-check` 的 `observedAtIso`。缺失时省略该参数，以脚本启动时刻与来源身份兜底。
+`--observed-at` 接受 Unix 秒、毫秒或 ISO 时间，可复用 `waiting_quota` 触发时间或已有的 `observedAtIso`。缺失时省略，以脚本启动时刻与来源身份兜底。个人号工作空间名为空但有 `rateLimits.accountId` 等 UUID 时仍传 `--from-workspace-id`。同邮箱多套餐可加 `--from-plan <plan>` 指明原套餐。
 
-同平台切号在写盘前持锁复核。配额回写递增的索引版本和可识别的同号 OAuth 续期不触发切号告警。若期间切到别的账号又切回，脚本仍会根据切号记录停止覆写，返回 `switchDetected` 与可定位的 `currentAccount` 实时配额。`already_switched_externally` 表示已核实可用。遇到 `external_switch_detected` 或 `external_identity_mismatch` 时暂停派发并等待决定。详见[切号观察与互斥](references/protocol-and-quotas.md#切号观察与互斥)。
+写盘前脚本持锁复核，忽略配额回写带来的索引版本变化和可识别的同号 OAuth 续期。[检测到外切](references/protocol-and-quotas.md#切号观察与互斥)即停止覆写，包括切回原号，并返回 `switchDetected` 和可定位的 `currentAccount`。
+
+- `already_switched_externally` 表示当前号刷新后可用。若有 `staleQuotaNote` 或 `summaryStale: true`，仍须先只读复核。
+- `external_switch_detected` 或 `external_identity_mismatch` 先只读复核身份和实时周期额度。身份唯一一致、套餐可用时按需重载续跑，否则暂停报告。已启用自动回退不影响使用健康套餐，禁止自动重切或消耗 `Credit`。
+- `switch_receipt_unconfirmed` 必须先查明[最终写盘结果](references/drain-and-recovery.md#切号前双重核验载荷)，再按上述条件复核恢复。结果不明时暂停报告，禁止重试。
 
 ## 许可证（License）
 

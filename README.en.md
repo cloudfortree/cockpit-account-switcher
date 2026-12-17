@@ -84,9 +84,13 @@ node scripts/cockpit_switch.mjs switch --platform codex \
 node scripts/cockpit_switch.mjs status --platform codex --public-safe
 ```
 
-`--observed-at` accepts Unix seconds, milliseconds, or an ISO timestamp. Reuse the time of the `waiting_quota` event or the `observedAtIso` from an existing `status` or `drain-check` result. Omit the flag if unavailable. The CLI then uses its start time and the source identity.
+`--observed-at` accepts Unix seconds, milliseconds, or an ISO timestamp. Reuse the `waiting_quota` event time or an existing `observedAtIso`. If omitted, the CLI uses its start time and the source identity. Pass `--from-workspace-id` when a UUID such as `rateLimits.accountId` is available, even for unnamed personal workspaces. Use `--from-plan <plan>` to distinguish plans sharing an email.
 
-Before writing, the CLI acquires a per-platform lock and checks for intervening switches. It ignores index revisions caused by quota writes and recognizable OAuth renewals for the same account. Evidence of a switch still stops the write, even if the user switched back. The CLI preserves the active login and returns `switchDetected` and live quota in `currentAccount` when available. `already_switched_externally` confirms usable quota. For `external_switch_detected` or `external_identity_mismatch`, pause for review and a decision. Do not switch again automatically. See [switch detection and locking](references/protocol-and-quotas.md#切号观察与互斥).
+Before writing, the CLI checks for [intervening switches](references/protocol-and-quotas.md#切号观察与互斥) under a per-platform lock. It ignores quota-related index revisions and recognizable OAuth renewals for the same account. A switch, even a switch back, stops the write. The CLI returns `switchDetected` and, when identifiable, `currentAccount`.
+
+- `already_switched_externally` means the refreshed account shows usable quota. If `staleQuotaNote` or `summaryStale: true` is present, verify it read-only first.
+- For `external_switch_detected` or `external_identity_mismatch`, verify identity and live periodic quota read-only. If one account matches and included quota is usable, reload credentials as needed and resume. Otherwise pause and report. Enabled Credit fallback alone does not block included usage. Do not switch again or spend Credits automatically.
+- For `switch_receipt_unconfirmed`, establish the [final write outcome](references/drain-and-recovery.md#切号前双重核验载荷) before applying the same checks. If the outcome remains unclear, pause and report without retrying.
 
 ## License
 

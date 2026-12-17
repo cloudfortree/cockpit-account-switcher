@@ -61,15 +61,17 @@ Cockpit-Tools 桌面端启动后在 `~/.cockpit_tools/server.json`（可通过 `
 
 | 证据 | 判断方式 |
 | --- | --- |
-| `current_id`、`list.current` | 统一账号 ID 的字符串和数字表示，识别布尔值及其数字、字符串形式。已有另一来源指向同一账号时，补齐或省略重复标记不触发告警。两个明确 ID 发生变化时即使其他来源滞后也停止。配额回写会递增通用索引 `revision`，切号检测忽略该字段。 |
+| `current_id`、`list.current` | 统一账号 ID 的字符串和数字表示，识别布尔值及其数字、字符串形式。已有另一来源指向同一账号时，补齐或省略重复标记不触发告警。统一索引、平台索引（SQLite，缺有效 ID 时读取 `index.json`）与列表中的非空当前 ID 发生变化、彼此指向不同账号或无法映射到列表行时均停止覆写（冲突或缺失时不自动确认外切成功）。配额回写会递增通用索引 `revision`，切号检测忽略该字段。 |
 | `summaries.last_used`、列表的 `last_used` / `lastUsed` / `switchedAt` | 每个账号的列表双别名 `last_used` 与 `lastUsed` 取较大值，`switchedAt` 独立比较。首次读取时只认严格晚于观察起点的记录，秒级时间按该秒起点比较。字段改名或从缺失、零值回填观察秒之前的旧时间不算切号。已有时间在快照间前移时，即使同秒取整或宿主时钟略快，也会阻止覆写。 |
 | `history.timestamp`、`history.sequence` | 只看 `switch_history.sqlite` 中对应平台的 `scope`。逐条解析 Unix 秒、毫秒、数字字符串和日期时间后取最新值。日期与时间之间支持 `T`、`t` 或空格，保留显式时区，历史记录缺少时区时按 UTC 解析。还比较记录数与最大序号，缺少序号时用 `rowid`，同秒追加记录也能识别。 |
-| `source_identity`、`client_identity`、`identity_unverified` | 核对来源、当前账号、本地身份和工作空间。身份丢失、耗尽来源无法定位或匹配有歧义时暂停，返回的账号仅供排障。 |
+| `source_identity`、`client_identity`、`identity_unverified` | 比较来源、当前行和本地身份。已确认新邮箱的唯一当前行时，旧邮箱的多条套餐记录不影响核验。重复工作空间与邮箱配对、当前标记冲突或身份丢失时停止覆写，返回的账号仅供排查。 |
 | `auth.mtimeMs`、`auth.session` | Codex 观察期间，若邮箱、用户、工作空间、套餐、认证模式和登录会话保持一致，仅令牌轮换或刷新时间推进可继续。两份令牌重复声明同一 `sid` 只计一次。新登录时间、会话变更、任一原有令牌丢失、`last_refresh` 倒退或无法解释的重写均阻止覆写。 |
 
-**启动前的续期**。若启动前已有 `auth.json` 写入，脚本要求工作空间与传入来源一致，或在未传工作空间时由当前索引印证原账号 ID。已传邮箱也须匹配。刷新时间须与文件写入时间吻合。JWT 的 `auth_time` 精度为秒，若提供该字段，登录时间须严格早于观察起点所在秒。同秒内无法确认先后，暂停覆写。续期不能抵消切号记录或其他身份冲突。
+**启动前的续期**。启动前若有 `auth.json` 写入，工作空间须与传入来源一致。未传工作空间时，须由当前索引印证原账号 ID。已传邮箱、套餐也须匹配。刷新时间须与文件写入时间吻合。JWT 的 `auth_time` 精度为秒，若提供该字段，登录时间须严格早于观察起点所在秒。同秒内无法确认先后，暂停覆写。续期不能抵消切号记录或其他身份冲突。
 
-**互斥与结果**。写盘前独占 Cockpit 目录下的 `.cockpit_switch_<platform>.lock`，短暂退避等待同平台调用，回收死进程或超时旧锁。持锁再次排空并复核列表，写盘请求结束后释放。锁仅协调遵守该约定的脚本进程。若刷新后出现切号信号或等待过锁，重新查询可定位的生效账号实时额度。只有 `platform_lock` 时也暂停，避免重复写入。详见[结果分流](drain-and-recovery.md#切号前双重核验载荷)。
+**互斥与结果**。写盘前独占 Cockpit 目录下的 `.cockpit_switch_<platform>.lock`，短暂退避等待同平台调用，回收死进程或超时旧锁。持锁再次排空并复核列表，写盘请求结束后释放。锁仅协调遵守该约定的脚本进程。仅有 `platform_lock` 也停止覆写。
+
+刷新期间出现切号信号、等待过锁，或同一账号 ID 的邮箱、工作空间、套餐或用户 ID 发生变化（含待写盘目标行）时，脚本停止覆写并补查生效账号的实时额度（身份字段变化同时标记 `identity_unverified`）。若补查结果可用于确认外切成功，脚本再核对一次身份。期间又发生切号或身份无法确认时，丢弃这次额度，返回 `external_identity_mismatch` 和 `currentAccount: null`，按[结果分流](drain-and-recovery.md#切号前双重核验载荷)只读复核。
 
 ## 全量支持平台与限额结构
 
@@ -124,7 +126,7 @@ Cockpit-Tools 桌面端启动后在 `~/.cockpit_tools/server.json`（可通过 `
 | 单一长周期窗口（如 `weekly` / `sevenDay`）显示有余量即认为账号可用，或忽略 `status: "failed"` / `"unknown"` / `summary_exhausted: true` | 多窗口平台各独立周期池构成与门（`AND`），且授权失效或缺少状态时 `quota.status` 为 `failed`/`unavailable`/`unknown`；Antigravity 摘要项 `summary_exhausted: true` 表示该池已耗尽 | 要求 `quotaStatus` 非 `failed`/`unavailable`/`unknown`、`creditOnly === false`、无数值解析异常且全部生效套餐窗口 `remainingPercent > 0`（脚本自动汇总为 `usable`、`includedQuotaExhausted` 与 `bottleneckRemainingPercent`） |
 | 看到 Team / Enterprise 客户端限额返回 `spendControlReached: true` 或 `individualLimit.remainingPercent: 0` 即判定耗尽 | 关闭超额付费（预算设为 `0`）时上述两项常驻此值，不代表套餐内基础额度耗尽 | 需同时满足 `ordinaryUsageAllowed === true`、`rateLimitReachedType == null` 且各套餐内周期窗口 `usedPercent < 100` 才判定套餐内额度可用 |
 | 看到 `ordinaryUsageAllowed === true` 或未抛出 `usageLimitExceeded`，在套餐窗口 `usedPercent >= 100` 且持有 `Credit` 时仍继续执行 | 当账号开启自动扣费 `Credit` 时，套餐周期耗尽不会触发限流拦截，而是静默转为消耗 `Credit` | 只要任一套餐内周期窗口 `usedPercent >= 100`（`remainingPercent <= 0`），无论是否返回允许调用或持有 `Credit`，一律判定耗尽并切号；若 Cockpit 刷新滞后仍报原号可用，确认无外部切号后传 `--current-exhausted` 切走 |
-| 仅凭 `email` 或缓存的 Cockpit `current_id` 判定同邮箱多工作空间未发生外部切号 | 同一邮箱与 `user_id` 可同时绑定多个工作空间；当存在 3 个及以上同身份工作空间且 Cockpit 缺少正向工作空间 UUID 映射时，即使索引变化也不能仅凭邮箱证明客户端所在行 | 联合传入 `--from-account-id`、`--from-workspace-id` 与 `--from-email`；脚本对 2 工作空间鸽巢证明与 3+ 同身份工作空间正向匹配严格区分，无法唯一证明时返回 `external_identity_mismatch` |
+| 仅凭邮箱或 `current_id` 推断同邮箱多工作空间的生效账号 | 同一邮箱和用户 ID 可绑定多个工作空间。列表可能缺少 UUID 映射 | 已知原 Cockpit ID 时传 `--from-account-id`。缺映射时可用 `--from-plan` 区分同邮箱套餐。本地套餐仅在邮箱和工作空间 UUID 均与来源匹配时用于消歧。工作空间改变时，除原号外仍有多个同身份候选须有明确 UUID 映射。详见[来源消歧](drain-and-recovery.md#切号前双重核验载荷)。 |
 | 触发限额后未刷新复查直接切走，错过原账号周期额度恢复 | 排空其余会话期间，原账号可能因周期自然到期或额度补充而恢复套餐内周期额度 | 排空后执行实时刷新复查；仅当原账号**套餐内周期额度**恢复（`usable === true` 且各周期窗口 `usedPercent < 100`）时直接恢复原会话（不得因存在 `Credit` 而留在 `0%` 账号） |
 | 假定 `request.automation` 的 `switch` 与界面切号一致重启桌面端，或将侧车 / CLI 后台进程误判为桌面主进程 | `automation` 在 `codex`（传 `launch_after_switch = false`）与 `antigravity`（`LocalNoLaunch`）上不会自动重启桌面端；Electron IDE 会派生辅助/Node 进程 | 切号前先探测调用者宿主祖先进程（含 GUI 与 CLI 宿主），再快照默认桌面 GUI 主进程运行态（兼容 macOS `.app` 路径与跨平台隔离 `--user-data-dir`），切号后按原运行态补齐重启或确认新 PID |
 
@@ -138,11 +140,13 @@ Cockpit-Tools 桌面端启动后在 `~/.cockpit_tools/server.json`（可通过 `
 | `status` | `[--platform <p>] [--refresh] [--strategy <nearest-deadline\|most-remaining\|earliest-reset>] [--offset <n>] [--limit <n>] [--max-chars <512..500000>] [--public-safe]` | 查询账号列表、套餐周期窗口余量、`extraCredits`、`creditProtectionTriggered`、`quotaErrors`、生效身份、桌面运行态及候选排序（`--refresh` 会向 Cockpit 请求实时配额，不发出切号指令） |
 | `instances` | `[--platform <p>] [--desktop-exe <path>] [--public-safe]` | 探测目标平台默认桌面端主进程（`wasRunningBeforeSwitch`、`runningInstances`）、多开隔离实例、宿主进程树自保护态与启动入口 |
 | `drain-check` | `[--platform <p>] [--active-window-sec <sec>] [--exclude-thread <ids>] [--exclude-conversation <ids>] [--process-names <names>] [--public-safe]` | 检查本地会话日志、受限回环宿主接口（禁止重定向）或指定进程是否仍有运行中会话，返回 `probeSupported`、`drainState`（`confirmed_clear \| running \| unverified`）、`clearToSwitch`、`probeErrors`（目录扫描上限 6 层，超限或读取异常记入 `probeErrors`；无本地探测能力时 `drainState: "unverified"` 且 `clearToSwitch: false`） |
-| `switch` | `[--platform <p>] [--strategy <mode> \| --to <id>] [--observed-at <time>] [--from-account-id <id>] [--from-workspace-id <uuid>] [--from-email <email>] [--current-exhausted] [--desktop-exe <path>] [--no-restart-instances] [--launch-client] [--restart-timeout-ms <ms>] [--max-chars <512..500000>] [--public-safe] (--allow-switch \| --dry-run)` | 单次调用执行宿主自保护、排空、缓存初筛、按需实时核验、多工作空间与外部切号检查。写盘前持锁复核，写盘后检查回执并按原态重启桌面。`--dry-run` 仅刷新和预览。 |
+| `switch` | `[--platform <p>] [--strategy <mode> \| --to <id>] [--observed-at <time>] [--from-account-id <id>] [--from-workspace-id <uuid>] [--from-email <email>] [--from-plan <plan>] [--current-exhausted] [--desktop-exe <path>] [--no-restart-instances] [--launch-client] [--restart-timeout-ms <ms>] [--max-chars <512..500000>] [--public-safe] (--allow-switch \| --dry-run)` | 单次调用执行宿主自保护、排空、缓存初筛、按需实时核验、多工作空间与外部切号检查。写盘前持锁复核，写盘后检查回执并按原态重启桌面。`--dry-run` 仅刷新和预览。 |
 
 - **退出码语义**：
-  - `0`：执行成功（`status`、`instances`、`drain-check` 确认空闲、`--dry-run` 预览、`switch --allow-switch` 切号及桌面重启确认成功，或已唯一核实 `usable === true` 的 `already_switched_externally` / `current_account_still_usable`）。
-  - `1` 表示参数或通信异常、`external_switch_detected`（外切后套餐不可用或未核实，或仅有锁竞争、无法解释的认证重写）、`external_identity_mismatch`（身份或工作空间无法唯一证明）或 `switch_receipt_unconfirmed`（回执不明、目标冲突或分发后超时）。暂停派发，只读核验，禁止自动覆写。
+  - `0` 表示查询成功、排空确认、预览成功、切号完成或当前账号刷新后可用（`already_switched_externally` / `current_account_still_usable`）。有 `staleQuotaNote` 或 `summaryStale: true` 时仍须先只读核验，确认身份和实时套餐后再对账恢复。
+  - `1` 包括参数或通信异常，以及以下[需复核的结果](drain-and-recovery.md#切号前双重核验载荷)。暂停派发与覆写，不自动重切。
+    - `external_switch_detected`（套餐不可用、额度未核实或仅有锁竞争、认证重写等信号）和 `external_identity_mismatch`（身份暂不明确）先只读复核。身份唯一一致且实时套餐可用时按需重载续跑，不消耗 `Credit`，否则暂停报告。
+    - `switch_receipt_unconfirmed` 先只读核实最终写盘结果，明确后再按上述条件核验恢复。回执与结果仍无法核实时暂停报告。
   - `2`：无可用目标/候选，按 `reason` 区分：`no_usable_accounts`（全池核实耗尽/纯余额，存在可动用 Credit/重置卡时置 `creditConfirmationRequired: true` 并附带含 `recoveryResetAtIncomplete` 的 `accountsWithCreditsOnly[]`）、`no_accounts_configured`、`explicit_target_unusable`（`--force-current` 仅允许已核实且具可动用 Credit 的目标）、`no_eligible_candidates`、`quota_status_unverified`。
   - `3`：存在运行中会话（`sibling_sessions_still_running`）、无本地探测能力且未人工确认（`drain_unverified`）、排空探测异常或扫描超深（`drain_probe_failed`）、系统进程枚举异常（`desktop_probe_failed`）或运行于目标宿主进程树内（`caller_host_session_active`，不可由 `--ignore-running` 绕过）。
   - `4`：凭据已切换落盘（`switched: true`），但运行中桌面客户端重启未完成或发生异常（`switched_but_instance_restart_failed`，含异步 `spawn` 失败）；严禁重跑 `switch`，仅允许重新启动桌面客户端并按恢复提示核验续跑。
