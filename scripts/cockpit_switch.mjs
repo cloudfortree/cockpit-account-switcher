@@ -15,6 +15,7 @@ import path from "node:path";
 import process from "node:process";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const AUTOMATION_VERSION = 1;
 const REQUEST_TYPE = "request.automation";
@@ -23,10 +24,14 @@ const QUOTA_CONCURRENCY = 6;
 const CANDIDATE_BATCH_SIZE = 2;
 const WS_CLOSE_GRACE_MS = 750;
 const READ_RETRY_DELAYS_MS = [60, 160, 320];
+const CODEX_PROBE_RETRY_MAX = 2;
+const CODEX_PROBE_SETTLE_TIMEOUT_MS = 4_500;
 
 const PLATFORMS = [
   "antigravity",
   "antigravity_ide",
+  "gemini_desktop",
+  "t3code",
   "codex",
   "claude_manager",
   "zed",
@@ -96,7 +101,7 @@ function printHelp() {
     "",
     "Options:",
     "  --platform <name>            Target platform (default: codex). Run 'platforms --live' for all supported IDs.",
-    `  --strategy <mode>            Candidate sort: ${STRATEGIES.join(" | ")} (default: nearest-deadline).`,
+    `  --strategy <mode>            Candidate sort: ${STRATEGIES.join(" | ")} (most-remaining=highest long-window remaining, earliest-reset=soonest primary reset, nearest-deadline=soonest reset/card deadline; configurable default: nearest-deadline).`,
     "  --refresh                    Refresh all quotas for status. Switch verifies quotas on demand.",
     "  --to <accountId>             Explicit target Cockpit accountId for 'switch'.",
     "  --from-account-id <id>       Expected exhausted Cockpit accountId.",
@@ -109,7 +114,7 @@ function printHelp() {
     "  --exclude-conversation <ids> Comma-separated Antigravity conversationIds to exclude in 'drain-check'.",
     "  --process-names <names>      Optional comma-separated CLI process names to treat as active during drain-check.",
     "  --active-window-sec <sec>    Recency window in seconds for active session log detection (default: 1800).",
-    "  --mcp-log-dir <dir>          Optional MCP turn log directory for extra active-turn checks.",
+    "  --mcp-log-dir <dir>          Optional compatible bridge turn-log dir (<threadId>/<turnId>.jsonl Codex app-server events); leave unset otherwise.",
     "  --desktop-exe <path>         Optional explicit desktop client executable path override.",
     "  --no-restart-instances       Do not restart desktop client instances that were running before switch.",
     "  --launch-client              Launch desktop client after switch even when it was not running beforehand.",
@@ -126,11 +131,12 @@ function printHelp() {
     "  -h, --help                   Show this help text and exit.",
     "",
     "Examples:",
-    `  ${cmd} status --platform codex --refresh --strategy nearest-deadline`,
+    `  ${cmd} status --platform codex --refresh --strategy most-remaining`,
     `  ${cmd} instances --platform codex`,
     `  ${cmd} drain-check --platform codex`,
-    `  ${cmd} switch --platform codex --from-account-id "$EXHAUSTED_ACCOUNT_ID" --strategy nearest-deadline --dry-run`,
-    `  ${cmd} switch --platform codex --from-account-id "$EXHAUSTED_ACCOUNT_ID" --strategy nearest-deadline --allow-switch`,
+    `  ${cmd} switch --platform codex --from-account-id "$EXHAUSTED_ACCOUNT_ID" --strategy earliest-reset --dry-run`,
+    `  ${cmd} switch --platform codex --from-account-id "$EXHAUSTED_ACCOUNT_ID" --strategy most-remaining --allow-switch`,
+    `  ${cmd} switch --platform codex --from-account-id "$EXHAUSTED_ACCOUNT_ID" --to "$TARGET_ACCOUNT_ID" --allow-switch`,
   ].join("\n");
   process.stdout.write(`${text}\n`);
 }
@@ -469,6 +475,12 @@ function shortOpaqueHash(val) {
 const PUBLIC_SAFE_USER_ID_KEYS = new Set([
   "userId",
   "user_id",
+  "userIds",
+  "user_ids",
+  "chatgptUserId",
+  "chatgpt_user_id",
+  "chatgptAccountId",
+  "chatgpt_account_id",
   "providerUserId",
   "provider_user_id",
   "workspaceAccountId",
@@ -478,6 +490,12 @@ const PUBLIC_SAFE_REF_KEYS = new Set([
   "id",
   "accountId",
   "account_id",
+  "accountIds",
+  "account_ids",
+  "currentId",
+  "current_id",
+  "currentAccountId",
+  "current_account_id",
   "targetId",
   "target_id",
   "targetAccountId",
@@ -588,8 +606,220 @@ function scrubQuotedIdentifiersForPublic(text) {
   return out + text.slice(cursor);
 }
 
+const ALREADY_REDACTED_PLACEHOLDER_RE =
+  /^\[REDACTED(?:_(?:ID|REF|KEY|JWT|PATH|LABEL|FILE):[a-z0-9]+)?\]$/i;
+
+function scrubJsonQuotedFieldValues(text, keyPatternSource, formatValue) {
+  if (typeof text !== "string" || !text || !text.includes(":")) return text;
+  const openRe = new RegExp(`("(${keyPatternSource})"\\s*:\\s*")`, "gi");
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    openRe.lastIndex = cursor;
+    const match = openRe.exec(text);
+    if (!match) break;
+    const valStart = match.index + match[0].length;
+    out += text.slice(cursor, valStart);
+
+    let i = valStart;
+    let escaped = false;
+    let sawNewline = false;
+    let closedAt = -1;
+    let stopBeforeNext = -1;
+
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "\r" || ch === "\n") {
+        escaped = false;
+        sawNewline = true;
+        const nextLineStart = ch === "\r" && text[i + 1] === "\n" ? i + 2 : i + 1;
+        const rest = text.slice(nextLineStart);
+        if (/^[ \t]*(?:[{,\[]\s*)*"[^"\r\n]+"\s*:/.test(rest) || /^[ \t]+at\s+/.test(rest)) {
+          stopBeforeNext = i;
+          break;
+        }
+        i = nextLineStart;
+        continue;
+      }
+      if (escaped) {
+        escaped = false;
+        i++;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        if (sawNewline && i > valStart && /[\r\n{,\t ]/.test(text[i - 1]) && /^"[^"\r\n]+"\s*:/.test(text.slice(i))) {
+          stopBeforeNext = i;
+          break;
+        }
+        closedAt = i;
+        break;
+      }
+      i++;
+    }
+
+    const end = closedAt !== -1 ? closedAt : stopBeforeNext !== -1 ? stopBeforeNext : text.length;
+    const rawVal = text.slice(valStart, end);
+    const replacement = ALREADY_REDACTED_PLACEHOLDER_RE.test(rawVal) ? rawVal : formatValue(rawVal, match[2]);
+    out += replacement;
+    if (closedAt !== -1) {
+      out += '"';
+      cursor = closedAt + 1;
+    } else {
+      cursor = end;
+    }
+  }
+  return out + text.slice(cursor);
+}
+
+function scrubEmbeddedJsonIdentifiersForPublic(text) {
+  if (typeof text !== "string" || !text || !text.includes(":")) return text;
+  const userKeyPat = [...PUBLIC_SAFE_USER_ID_KEYS].join("|");
+  const refKeyPat = [...PUBLIC_SAFE_REF_KEYS].join("|");
+  let s = scrubJsonQuotedFieldValues(text, userKeyPat, (val) => `[REDACTED_ID:${shortOpaqueHash(val)}]`);
+  s = s.replace(
+    new RegExp(`("(${userKeyPat})"\\s*:\\s*)(-?\\d+(?:\\.\\d+)?)`, "gi"),
+    (_m, prefix, _k, val) => `${prefix}"[REDACTED_ID:${shortOpaqueHash(val)}]"`,
+  );
+  s = scrubJsonQuotedFieldValues(s, refKeyPat, (val) => `[REDACTED_REF:${shortOpaqueHash(val)}]`);
+  s = s.replace(
+    new RegExp(`("(${refKeyPat})"\\s*:\\s*)(-?\\d+(?:\\.\\d+)?)`, "gi"),
+    (_m, prefix, _k, val) => `${prefix}"[REDACTED_REF:${shortOpaqueHash(val)}]"`,
+  );
+  // A truncated object may never reach JSON.parse. Hide the entire ID container.
+  return scrubJsonCompositeSensitiveValues(s, userKeyPat + "|" + refKeyPat);
+}
+
+const SENSITIVE_CREDENTIAL_KEY_RE =
+  /token|secret|password|cookie|authorization|credential|api[_-]?key|private[_-]?key/i;
+
+function scrubEmbeddedJsonFragments(text, transformParsed) {
+  if (typeof text !== "string" || (!text.includes("{") && !text.includes("["))) return text;
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < text.length; i++) {
+    const startCh = text[i];
+    if (startCh !== "{" && startCh !== "[") continue;
+    const stack = [startCh === "{" ? "}" : "]"];
+    let inStr = false;
+    let escaped = false;
+    let endIdx = -1;
+    for (let j = i + 1; j < text.length; j++) {
+      const ch = text[j];
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === "{") {
+        stack.push("}");
+      } else if (ch === "[") {
+        stack.push("]");
+      } else if (ch === "}" || ch === "]") {
+        if (stack[stack.length - 1] !== ch) break;
+        stack.pop();
+        if (stack.length === 0) {
+          endIdx = j;
+          break;
+        }
+      }
+    }
+    if (endIdx === -1) continue;
+    const candidate = text.slice(i, endIdx + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object") {
+        out += text.slice(cursor, i) + JSON.stringify(transformParsed(parsed));
+        cursor = endIdx + 1;
+        i = endIdx;
+      }
+    } catch {}
+  }
+  return out + text.slice(cursor);
+}
+
+function scrubJsonCompositeSensitiveValues(text, keyPatternSource) {
+  if (typeof text !== "string" || !text || !text.includes(":")) return text;
+  const openRe = new RegExp(`("(${keyPatternSource})"\\s*:\\s*)`, "gi");
+  let out = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    openRe.lastIndex = cursor;
+    const match = openRe.exec(text);
+    if (!match) break;
+    const valStart = match.index + match[0].length;
+    if (valStart >= text.length) break;
+    const firstCh = text[valStart];
+    if (firstCh === '"') {
+      out += text.slice(cursor, valStart + 1);
+      cursor = valStart + 1;
+      continue;
+    }
+    out += text.slice(cursor, valStart);
+    if (firstCh === "{" || firstCh === "[") {
+      const stack = [firstCh === "{" ? "}" : "]"];
+      let inStr = false;
+      let escaped = false;
+      let endIdx = text.length;
+      for (let j = valStart + 1; j < text.length; j++) {
+        const ch = text[j];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === "{") {
+          stack.push("}");
+        } else if (ch === "[") {
+          stack.push("]");
+        } else if (ch === "}" || ch === "]") {
+          if (stack[stack.length - 1] !== ch) {
+            endIdx = j;
+            break;
+          }
+          stack.pop();
+          if (stack.length === 0) {
+            endIdx = j + 1;
+            break;
+          }
+        }
+      }
+      out += '"[REDACTED]"';
+      cursor = endIdx;
+    } else {
+      let endIdx = valStart;
+      while (endIdx < text.length && !/[\s,}\]\r\n]/.test(text[endIdx])) endIdx++;
+      out += '"[REDACTED]"';
+      cursor = endIdx;
+    }
+  }
+  return out + text.slice(cursor);
+}
+
 function sanitizePayloadForPublic(value, depth = 0, keyName = "") {
   if (value === null || value === undefined) return value;
+  if (keyName && SENSITIVE_CREDENTIAL_KEY_RE.test(keyName)) return "[REDACTED]";
+  if (typeof value === "object" && (PUBLIC_SAFE_USER_ID_KEYS.has(keyName) || PUBLIC_SAFE_REF_KEYS.has(keyName))) {
+    return "[REDACTED]";
+  }
   if (depth > 8) return "[OMITTED_MAX_DEPTH]";
   if (typeof value === "number" || typeof value === "bigint") {
     if (PUBLIC_SAFE_USER_ID_KEYS.has(keyName)) {
@@ -605,7 +835,31 @@ function sanitizePayloadForPublic(value, depth = 0, keyName = "") {
   }
   if (typeof value === "string") {
     if (PUBLIC_SAFE_PATH_KEYS.has(keyName)) return `[REDACTED_PATH:${shortOpaqueHash(value)}]`;
-    let s = redactPublicPaths(redactSensitiveText(value));
+    const trimmed = value.trim();
+    if (
+      !PUBLIC_SAFE_USER_ID_KEYS.has(keyName) &&
+      !PUBLIC_SAFE_REF_KEYS.has(keyName) &&
+      keyName !== "email" &&
+      keyName !== "label" &&
+      keyName !== "file" &&
+      ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))
+    ) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return JSON.stringify(sanitizePayloadForPublic(sanitizeReceipt(parsed), depth + 1));
+      } catch {}
+    }
+    let s = redactSensitiveText(value);
+    if (
+      !PUBLIC_SAFE_USER_ID_KEYS.has(keyName) &&
+      !PUBLIC_SAFE_REF_KEYS.has(keyName) &&
+      keyName !== "email" &&
+      keyName !== "label" &&
+      keyName !== "file"
+    ) {
+      s = scrubEmbeddedJsonFragments(s, (parsed) => sanitizePayloadForPublic(sanitizeReceipt(parsed), depth + 1));
+    }
+    s = redactPublicPaths(s);
     if (keyName === "email") return maskEmail(s);
     if (PUBLIC_SAFE_USER_ID_KEYS.has(keyName)) {
       return `[REDACTED_ID:${shortOpaqueHash(s)}]`;
@@ -619,6 +873,7 @@ function sanitizePayloadForPublic(value, depth = 0, keyName = "") {
     if (keyName === "file") {
       return `[REDACTED_FILE:${shortOpaqueHash(s)}]`;
     }
+    s = scrubEmbeddedJsonIdentifiersForPublic(s);
     s = scrubQuotedIdentifiersForPublic(s);
     s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmail(m));
     s = s.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, (m) => `[UUID:${shortOpaqueHash(m)}]`);
@@ -640,7 +895,11 @@ function sanitizePayloadForPublic(value, depth = 0, keyName = "") {
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     if (k === "title") continue;
-    out[k] = sanitizePayloadForPublic(v, depth + 1, k);
+    if (SENSITIVE_CREDENTIAL_KEY_RE.test(k)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = sanitizePayloadForPublic(v, depth + 1, k);
+    }
   }
   return out;
 }
@@ -654,12 +913,15 @@ function redactSensitiveText(text) {
       return JSON.stringify(sanitizeReceipt(parsed));
     } catch {}
   }
-  return text
-    // Quoted JSON key-value pairs first so embedded JSON error strings preserve surrounding non-secret fields
-    .replace(
-      /("[^"\r\n]*(?:token|secret|password|cookie|authorization|credential|api[_-]?key|private[_-]?key)[^"\r\n]*"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
-      "$1[REDACTED]$3",
-    )
+  const sensitiveJsonKeyPattern =
+    '[^"\\r\\n]*(?:token|secret|password|cookie|authorization|credential|api[_-]?key|private[_-]?key)[^"\\r\\n]*';
+  // Parse balanced embedded JSON fragments inside free text first (handles arrays/objects/nested keys)
+  let scrubbedJson = scrubEmbeddedJsonFragments(text, (parsed) => sanitizeReceipt(parsed));
+  // Fallback for unclosed/truncated composite JSON values (arrays, objects, unquoted primitives)
+  scrubbedJson = scrubJsonCompositeSensitiveValues(scrubbedJson, sensitiveJsonKeyPattern);
+  // Quoted JSON key-value pairs (state-aware across multiline values & consecutive fields)
+  scrubbedJson = scrubJsonQuotedFieldValues(scrubbedJson, sensitiveJsonKeyPattern, () => "[REDACTED]");
+  return scrubbedJson
     // Full HTTP Authorization / Proxy-Authorization header lines (Basic, Bearer, multi-param Digest, etc.)
     .replace(
       /(\b(?:proxy-)?authorization\s*:\s*)(?:basic|bearer|digest|token|ntlm|negotiate|apikey|api-key)?\s*[^\r\n]+/gi,
@@ -686,7 +948,7 @@ function sanitizeReceipt(value, depth = 0) {
   if (Array.isArray(value)) return value.slice(0, 20).map((item) => sanitizeReceipt(item, depth + 1));
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (/token|secret|password|cookie|authorization|credential|api[_-]?key|private[_-]?key/i.test(k)) {
+    if (SENSITIVE_CREDENTIAL_KEY_RE.test(k)) {
       out[k] = "[REDACTED]";
     } else {
       out[k] = sanitizeReceipt(v, depth + 1);
@@ -738,6 +1000,9 @@ function projectAccountBrief(acct) {
     includedQuotaExhausted: acct.includedQuotaExhausted,
     creditOnly: acct.creditOnly,
     creditProtectionTriggered: acct.creditProtectionTriggered,
+    accountForbidden: acct.accountForbidden,
+    rateLimited: acct.rateLimited,
+    windowParseError: acct.windowParseError,
     summaryStale: acct.summaryStale,
     bottleneckRemainingPercent: acct.bottleneckRemainingPercent,
     recoveryResetAt: acct.recoveryResetAt,
@@ -754,10 +1019,22 @@ function projectAccountBrief(acct) {
 }
 
 const EXTERNAL_RECOVERY =
-  "Verify identity, workspace and live quota read-only. If one account matches and included quota is usable, reload if needed and continue. Otherwise pause and report. Do not re-switch or spend Credits.";
+  "Verify identity and live quota read-only. If matched and usable, reload and continue; if only safe transient contention (e.g. platform_lock), recheck after a delay; else pause and report. Do not re-switch or spend Credits.";
+const EXTERNAL_RECOVERY_COMPACT =
+  "Verify identity & live quota read-only. Matched+usable: reload & continue; lock-only: delay recheck; else pause. Do not re-switch or spend Credits.";
 const RECEIPT_RECOVERY =
   "Do not retry. Verify the final write outcome read-only first. Once settled, confirm one matching identity and usable live plan quota before resuming. Otherwise pause and report.";
-const STALE_QUOTA_NOTE = "Verify identity and live plan quota read-only before reconciliation.";
+const RECEIPT_RECOVERY_COMPACT =
+  "Do not retry. Verify write outcome, identity & live plan quota read-only before resuming; else pause.";
+const CODEX_PROBE_RECOVERY =
+  "Cockpit-Tools failed to probe Windows ChatGPT.exe processes before writing credentials (read-only verification confirmed no credentials were written). Check for elevated, hung, or exiting ChatGPT.exe processes or inspect Cockpit-Tools logs before retrying.";
+const CODEX_PROBE_RECOVERY_COMPACT =
+  "No credentials written. Check elevated/hung ChatGPT.exe processes or Cockpit logs before retrying.";
+const TARGET_REAUTH_RECOVERY =
+  "Target account requires re-authentication in Cockpit-Tools (read-only verification confirmed no credentials were written). Re-authorize the target account or retry with --exclude-account to pick another healthy account.";
+const TARGET_REAUTH_RECOVERY_COMPACT =
+  "No credentials written. Re-authenticate target in Cockpit-Tools or retry with --exclude-account.";
+const STALE_QUOTA_NOTE = "Verify identity and live plan quota read-only before resuming or reconciling session state.";
 const CREDIT_GUARD_NOTE = "Automatic Credit fallback is enabled. Monitor included quota and stop before spending Credits.";
 
 function hasStaleQuota(payload) {
@@ -777,20 +1054,18 @@ function buildCompactSyncHint(payload, isPreview) {
     return `${preview}Verify live ${quota} first and check identity read-only. If matched with usable plan quota, reload as needed and resume unfinished work.`;
   }
   return preview + (codex
-    ? "Reload Codex credentials if needed. Reconcile identity and plan quota. Resume paused work only if both checks pass."
+    ? "Reload Codex credentials if needed. Verify identity and plan quota. Resume paused work only if both checks pass."
     : "Reload credentials if needed. Verify identity and plan quota before resuming unfinished work.");
 }
 
 let GLOBAL_PUBLIC_SAFE = false;
 
-function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLOBAL_PUBLIC_SAFE } = {}) {
+function formatBoundedJson(payloadRaw, maxChars, { publicSafe = GLOBAL_PUBLIC_SAFE } = {}) {
   const payload = publicSafe ? sanitizePayloadForPublic(payloadRaw) : payloadRaw;
   const limit = Math.max(1, maxChars - 1);
   const full = JSON.stringify(payload, null, 2);
   if (full.length <= limit) {
-    process.stdout.write(`${full}\n`);
-    if (exitCode !== 0) process.exitCode = exitCode;
-    return;
+    return `${full}\n`;
   }
 
   const alreadySwitched = Boolean(
@@ -827,13 +1102,20 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
     switched: payload.switched,
     dryRun: payload.dryRun,
     reason: payload.reason,
+    writeConfirmedAbsent: payload.writeConfirmedAbsent,
+    switchProbeRetries: payload.switchProbeRetries,
+    desktopClosedBeforeFailure: payload.desktopClosedBeforeFailure,
     observedAtIso: payload.observedAtIso,
     latestSwitchAtIso: payload.latestSwitchAtIso,
     switchDetected: payload.switchDetected,
     remediation: payload.remediation,
+    cockpitWarnings: Array.isArray(payload.cockpitReceipt?.warnings) && payload.cockpitReceipt.warnings.length > 0
+      ? payload.cockpitReceipt.warnings
+      : undefined,
     clearToSwitch: payload.clearToSwitch ?? payload.drainCheck?.clearToSwitch,
     creditBurnWarning: payload.creditBurnWarning,
     creditRiskStatus: payload.creditRiskStatus,
+    creditRiskError: payload.creditRiskError,
     creditConfirmationRequired: payload.creditConfirmationRequired,
     creditGuardNote: payload.creditGuardNote,
     staleQuotaNote: payload.staleQuotaNote,
@@ -891,6 +1173,25 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
     const rawTargetId = payload.targetAccount?.id ?? payload.wouldSwitchTo?.id;
     const compactPostHint = payload.postSwitchSyncHint ? buildCompactSyncHint(payload, false) : undefined;
     const compactPreviewHint = payload.onSuccessfulSwitch ? buildCompactSyncHint(payload, true) : undefined;
+    const drainBlocked =
+      payload.reason === "sibling_sessions_still_running" ||
+      payload.reason === "drain_probe_failed" ||
+      payload.reason === "drain_unverified";
+    const compactRiskErr =
+      typeof payload.creditRiskError === "string" && payload.creditRiskError
+        ? (/^[a-z][a-z0-9_]{1,48}$/.test(payload.creditRiskError)
+          ? payload.creditRiskError
+          : "credit_risk_check_failed")
+        : undefined;
+    const allSwitchSignals = Array.isArray(payload.switchDetected?.signals)
+      ? payload.switchDetected.signals
+      : [];
+    const nonLockSignals = allSwitchSignals.filter((s) => s !== "platform_lock" && s !== "cockpit_switch_busy");
+    const pickedSignals = (nonLockSignals.length > 0 ? nonLockSignals : allSwitchSignals).slice(0, 1);
+    const keepRemediation =
+      verifyReadOnly ||
+      payload.reason === "codex_process_probe_failed" ||
+      payload.reason === "target_reauth_required";
     const minimal = compactObject({
       truncated: true,
       ok: payload.ok ?? true,
@@ -898,24 +1199,36 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
       dryRun: payload.dryRun,
       switched: payload.switched,
       reason: payload.reason,
+      writeConfirmedAbsent: payload.writeConfirmedAbsent,
+      switchProbeRetries: payload.switchProbeRetries,
+      desktopClosedBeforeFailure: payload.desktopClosedBeforeFailure,
       observedAtIso: payload.observedAtIso,
       latestSwitchAtIso: payload.latestSwitchAtIso,
       switchDetected: payload.switchDetected ? {
         detectedAtIso: payload.switchDetected.detectedAtIso,
-        signals: payload.switchDetected.signals.slice(0, 1),
+        signals: pickedSignals,
+        signalCount: allSwitchSignals.length,
+        ...(allSwitchSignals.length > pickedSignals.length ? { signalsTruncated: true } : {}),
       } : undefined,
       creditBurnWarning: payload.creditBurnWarning,
       creditRiskStatus: payload.creditRiskStatus,
+      creditRiskError: compactRiskErr,
       creditConfirmationRequired: payload.creditConfirmationRequired,
       summaryStale: summary.summaryStale,
-      remediation: verifyReadOnly ? payload.remediation : undefined,
+      remediation: keepRemediation ? payload.remediation : undefined,
       nextEarliestResetAt: payload.nextEarliestResetAt,
       nextEarliestResetAtIncomplete: payload.nextEarliestResetAtIncomplete,
       targetId: typeof rawTargetId === "string" ? rawTargetId.slice(0, 80) : rawTargetId,
       runningSessionCount: runningArr ? runningArr.length : undefined,
       postSwitchSyncHint: compactPostHint,
       onSuccessfulSwitch: compactPreviewHint,
-      howToRetrieveFull: alreadySwitched || verifyReadOnly ? "Do NOT re-run switch. Run status." : "Narrow with --limit.",
+      howToRetrieveFull: alreadySwitched || verifyReadOnly
+        ? "Do NOT re-run switch. Run status."
+        : payload.reason === "codex_process_probe_failed" || payload.reason === "target_reauth_required"
+          ? "Run status or instances."
+          : drainBlocked
+            ? "Run drain-check or status with larger --max-chars."
+            : "Narrow with --limit.",
     });
     serialized = JSON.stringify(minimal);
     if (serialized.length > limit && typeof minimal.targetId === "string" && minimal.targetId.length > 32) {
@@ -932,9 +1245,45 @@ function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLO
       if (minimal.switchDetected) delete minimal.switchDetected.detectedAtIso;
       serialized = JSON.stringify(minimal);
     }
+    if (serialized.length > limit) {
+      delete minimal.observedAtIso;
+      delete minimal.latestSwitchAtIso;
+      serialized = JSON.stringify(minimal);
+    }
+    if (serialized.length > limit && keepRemediation) {
+      if (payload.reason === "switch_receipt_unconfirmed") {
+        minimal.remediation = RECEIPT_RECOVERY_COMPACT;
+      } else if (payload.reason === "codex_process_probe_failed") {
+        minimal.remediation = CODEX_PROBE_RECOVERY_COMPACT;
+      } else if (payload.reason === "target_reauth_required") {
+        minimal.remediation = TARGET_REAUTH_RECOVERY_COMPACT;
+      } else if (payload.switchDetected) {
+        minimal.remediation = EXTERNAL_RECOVERY_COMPACT;
+      }
+      serialized = JSON.stringify(minimal);
+    }
+    while (serialized.length > limit && typeof minimal.remediation === "string" && minimal.remediation.length > 24) {
+      const over = serialized.length - limit;
+      const nextLen = minimal.remediation.length - Math.max(over + 3, 8);
+      if (nextLen < 24) {
+        delete minimal.remediation;
+      } else {
+        minimal.remediation = `${minimal.remediation.slice(0, nextLen).trimEnd()}...`;
+      }
+      serialized = JSON.stringify(minimal);
+    }
+    if (serialized.length > limit) {
+      delete minimal.postSwitchSyncHint;
+      delete minimal.onSuccessfulSwitch;
+      serialized = JSON.stringify(minimal);
+    }
   }
 
-  process.stdout.write(`${serialized}\n`);
+  return `${serialized}\n`;
+}
+
+function writeBoundedJson(payloadRaw, maxChars, exitCode = 0, { publicSafe = GLOBAL_PUBLIC_SAFE } = {}) {
+  process.stdout.write(formatBoundedJson(payloadRaw, maxChars, { publicSafe }));
   if (exitCode !== 0) process.exitCode = exitCode;
 }
 
@@ -984,18 +1333,70 @@ function readServerConfig() {
   if (typeof parsed.auth_token !== "string" || parsed.auth_token.trim().length === 0) {
     throw new Error(`Missing non-empty auth_token in ${explicit}.`);
   }
+  const stringList = (val) =>
+    Array.isArray(val) ? val.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()) : [];
   return {
     cockpitDir: path.dirname(explicit),
     wsPort: port,
     authToken: parsed.auth_token,
     appVersion: parsed.version ?? null,
+    automationFeatures: stringList(parsed.automation_features),
+    automationSwitchTargets: stringList(parsed.automation_switch_targets),
+    automationQueryTargets: stringList(parsed.automation_query_targets),
   };
 }
 
 class CockpitConnectError extends Error {}
 
+class CockpitAutomationError extends Error {
+  constructor(code, remoteMessage) {
+    const normalizedCode = typeof code === "string" && code.trim() ? code.trim() : "AUTOMATION_ERROR";
+    const normalizedMsg = typeof remoteMessage === "string" && remoteMessage.trim() ? remoteMessage.trim() : "Request failed";
+    super(`${normalizedCode}: ${normalizedMsg}`);
+    this.name = "CockpitAutomationError";
+    this.code = normalizedCode;
+    this.remoteMessage = normalizedMsg;
+  }
+}
+
+function isReadAutomationOperation(op) {
+  return (
+    op === "list" ||
+    op === "quota" ||
+    op === "list_codebuddy_cn_cli" ||
+    op === "codebuddy_cn_cli_quota"
+  );
+}
+
+function buildPlatformCommand(action, platform, extra = {}) {
+  if (platform === "codebuddy_cn_cli") {
+    if (action === "list") return { operation: "list_codebuddy_cn_cli" };
+    if (action === "quota") {
+      return {
+        operation: "codebuddy_cn_cli_quota",
+        accountId: extra.accountId,
+        refresh: Boolean(extra.refresh),
+      };
+    }
+    if (action === "switch") {
+      return {
+        operation: "launch_codebuddy_cn_cli",
+        accountId: extra.accountId,
+      };
+    }
+  }
+  if (action === "list") return { operation: "list", platform };
+  if (action === "quota") {
+    return { operation: "quota", platform, accountId: extra.accountId, refresh: Boolean(extra.refresh) };
+  }
+  if (action === "switch") {
+    return { operation: "switch", platform, accountId: extra.accountId };
+  }
+  throw new Error(`Unsupported automation action '${action}'.`);
+}
+
 async function callCockpitAutomation(server, command, timeoutMs = 60_000, deferRetry = false) {
-  const retryRead = !deferRetry && (command.operation === "list" || command.operation === "quota");
+  const retryRead = !deferRetry && isReadAutomationOperation(command.operation);
   for (let attempt = 0; ; attempt++) {
     try {
       return await sendAutomationRequest(server, command, timeoutMs);
@@ -1032,7 +1433,7 @@ async function sendAutomationRequest(server, command, timeoutMs) {
         ws.close();
       } catch {}
       // Give single-connection servers time to release the slot before the next request.
-      const waitForClose = command.operation === "list" || command.operation === "quota";
+      const waitForClose = isReadAutomationOperation(command.operation);
       if (waitForClose && sent && ws.readyState === WebSocket.CLOSING) {
         await new Promise((done) => {
           const grace = setTimeout(done, WS_CLOSE_GRACE_MS);
@@ -1070,8 +1471,15 @@ async function sendAutomationRequest(server, command, timeoutMs) {
         }
         if (payload.status === "ok") {
           settle(resolve, payload.data);
+        } else if (payload.status === "error") {
+          settle(reject, new CockpitAutomationError(payload.code, payload.message));
         } else {
-          settle(reject, new Error(`${payload.code || "AUTOMATION_ERROR"}: ${payload.message || "Request failed"}`));
+          settle(
+            reject,
+            new Error(
+              `Invalid Cockpit automation response status '${String(payload.status)}' (${payload.code || "PROTOCOL_ERROR"}).`,
+            ),
+          );
         }
       } catch (err) {
         settle(reject, err);
@@ -1110,96 +1518,6 @@ function listMarksCurrent(account) {
   );
 }
 
-function readPlatformSqliteIndexId(db) {
-  const cols = db.prepare("PRAGMA table_info(account_index_state)").all().map((c) => c.name);
-  if (!cols.includes("state")) return null;
-  const where = cols.includes("singleton") ? "WHERE singleton = 1" : "";
-  const row = db.prepare(`SELECT state FROM account_index_state ${where} LIMIT 1`).get();
-  if (!row || row.state == null || row.state === "") return null;
-  if (typeof row.state !== "string") throw new Error("Cannot verify the Cockpit account index.");
-  // Quota writebacks also advance the index revision. Only the selected ID matters here.
-  return indexCurrentId(JSON.parse(row.state));
-}
-
-function readCockpitCurrentAccountId(cockpitDir, platform) {
-  let readError = false;
-  // 1. Check unified provider_current_accounts.sqlite
-  const unifiedDbPath = path.join(cockpitDir, "provider_current_accounts.sqlite");
-  if (fs.existsSync(unifiedDbPath)) {
-    try {
-      const db = new DatabaseSync(unifiedDbPath, { open: true, readOnly: true });
-      try {
-        const cols = db.prepare("PRAGMA table_info(current_refs)").all().map((c) => c.name);
-        if (cols.includes("platform") && cols.includes("account_id")) {
-          const row = db.prepare("SELECT account_id FROM current_refs WHERE platform = ?").get(platform);
-          const currentId = normalizeAccountId(row?.account_id);
-          if (currentId) return { currentId, source: "provider_current_accounts.sqlite", readError: false };
-        }
-      } finally {
-        db.close();
-      }
-    } catch {
-      readError = true;
-    }
-  }
-
-  // 2. Check <platform>_accounts.sqlite -> account_index_state.state.current_id
-  const dbStem = platform === "antigravity_ide" ? "antigravity" : platform.replace(/-/g, "_");
-  const platformDbPath = path.join(cockpitDir, `${dbStem}_accounts.sqlite`);
-  let platformReadError = false;
-  if (fs.existsSync(platformDbPath)) {
-    try {
-      const db = new DatabaseSync(platformDbPath, { open: true, readOnly: true });
-      try {
-        const currentId = readPlatformSqliteIndexId(db);
-        if (currentId) return { currentId, source: `${dbStem}_accounts.sqlite`, readError };
-      } finally {
-        db.close();
-      }
-    } catch {
-      platformReadError = true;
-      readError = true;
-    }
-  }
-
-  // 3. Check <platform>_accounts/index.json (only when platform SQLite returned no valid ID without error)
-  const indexJsonPath = path.join(cockpitDir, `${dbStem}_accounts`, "index.json");
-  if (!platformReadError && fs.existsSync(indexJsonPath)) {
-    try {
-      const parsed = readJsonFileSafely(indexJsonPath, "account index.json");
-      const currentId = indexCurrentId(parsed);
-      if (currentId) return { currentId, source: `${dbStem}_accounts/index.json`, readError };
-    } catch {
-      readError = true;
-    }
-  }
-
-  return { currentId: null, source: null, readError };
-}
-
-function readCodexSqliteSummaries(cockpitDir) {
-  const map = new Map();
-  const dbPath = path.join(cockpitDir, "codex_accounts.sqlite");
-  if (!fs.existsSync(dbPath)) return map;
-  try {
-    const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    try {
-      const rows = db.prepare("SELECT account_id, plan_type, provider_user_id FROM summaries").all();
-      for (const r of rows) {
-        if (r?.account_id) {
-          map.set(String(r.account_id), {
-            planType: r.plan_type ? String(r.plan_type).toLowerCase() : null,
-            providerUserId: r.provider_user_id ? String(r.provider_user_id) : null,
-          });
-        }
-      }
-    } finally {
-      db.close();
-    }
-  } catch {}
-  return map;
-}
-
 function resolveCodexHome() {
   if (process.env.CODEX_HOME) return path.resolve(process.env.CODEX_HOME);
   return path.join(os.homedir(), ".codex");
@@ -1210,10 +1528,28 @@ function decodeJwtPayload(jwt) {
   const parts = jwt.split(".");
   if (parts.length < 2) return null;
   try {
-    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+function readIndexSnapshot(filePath, useCurrentId) {
+  const state = { exists: false, readError: false, rawDigest: null, size: 0, currentId: null };
+  try {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat) return state;
+    state.exists = true;
+    if (!stat.isFile()) throw new Error("Invalid account index file.");
+    const buf = fs.readFileSync(filePath);
+    state.rawDigest = crypto.createHash("sha256").update(buf).digest("hex");
+    state.size = buf.length;
+    if (useCurrentId) state.currentId = indexCurrentId(JSON.parse(buf.toString("utf8")));
+  } catch {
+    state.readError = true;
+  }
+  return state;
 }
 
 function readLocalCodexAuth() {
@@ -1221,19 +1557,83 @@ function readLocalCodexAuth() {
   const stat = fs.lstatSync(authPath, { throwIfNoEntry: false });
   if (!stat) return { local: null, auth: null };
   const mtimeMs = Math.trunc(stat.mtimeMs);
+  let rawDigest = null;
+  let size = 0;
   try {
-    const raw = readJsonFileSafely(authPath, "Codex auth.json");
-    const idClaims = decodeJwtPayload(raw?.tokens?.id_token) || {};
-    const accessClaims = decodeJwtPayload(raw?.tokens?.access_token) || {};
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { local: null, auth: { mtimeMs, readError: true } };
+    }
+    const rawBuf = fs.readFileSync(authPath);
+    rawDigest = crypto.createHash("sha256").update(rawBuf).digest("hex");
+    size = rawBuf.length;
+    const raw = JSON.parse(rawBuf.toString("utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { local: null, auth: { mtimeMs, readError: true } };
+    }
+    const badTokensShape =
+      raw.tokens !== undefined && raw.tokens !== null && (typeof raw.tokens !== "object" || Array.isArray(raw.tokens));
+    if (badTokensShape) {
+      return { local: null, auth: { mtimeMs, readError: false, identityUnverified: true } };
+    }
+    const rawIdToken = raw?.tokens?.id_token;
+    const rawAccessToken = raw?.tokens?.access_token;
+    const idClaimsRaw = decodeJwtPayload(rawIdToken);
+    const accessClaimsRaw = decodeJwtPayload(rawAccessToken);
+    const idClaims = idClaimsRaw || {};
+    const accessClaims = accessClaimsRaw || {};
     const idAuth = idClaims["https://api.openai.com/auth"];
     const accessAuth = accessClaims["https://api.openai.com/auth"];
     const text = (v) => typeof v === "string" ? v.trim() || null : null;
-    const email = text(idClaims.email) || text(accessClaims["https://api.openai.com/profile"]?.email);
-    const workspaceAccountId =
-      text(raw?.tokens?.account_id) || text(accessAuth?.chatgpt_account_id) || text(idAuth?.chatgpt_account_id);
-    const userId = text(accessAuth?.chatgpt_user_id) || text(accessAuth?.user_id) ||
-      text(idAuth?.chatgpt_user_id) || text(idAuth?.user_id);
-    const planType = text(accessAuth?.chatgpt_plan_type) || text(idAuth?.chatgpt_plan_type);
+    const idTopEmail = text(idClaims.email);
+    const idProfileEmail = text(idClaims["https://api.openai.com/profile"]?.email);
+    const accessTopEmail = text(accessClaims.email);
+    const accessProfileEmail = text(accessClaims["https://api.openai.com/profile"]?.email);
+    const email = idTopEmail || idProfileEmail || accessTopEmail || accessProfileEmail;
+    const tokenWorkspaceId = text(raw?.tokens?.account_id);
+    const accessWorkspaceId = text(accessAuth?.chatgpt_account_id);
+    const idWorkspaceId = text(idAuth?.chatgpt_account_id);
+    const jwtWorkspaceId = accessWorkspaceId || idWorkspaceId;
+    const workspaceAccountId = tokenWorkspaceId || jwtWorkspaceId;
+    const accessChatgptUserId = text(accessAuth?.chatgpt_user_id);
+    const accessPlainUserId = text(accessAuth?.user_id);
+    const idChatgptUserId = text(idAuth?.chatgpt_user_id);
+    const idPlainUserId = text(idAuth?.user_id);
+    const accessUserId = accessChatgptUserId || accessPlainUserId;
+    const idUserId = idChatgptUserId || idPlainUserId;
+    const userId = accessUserId || idUserId;
+    const accessPlan = text(accessAuth?.chatgpt_plan_type);
+    const idPlan = text(idAuth?.chatgpt_plan_type);
+    const planType = accessPlan || idPlan;
+
+    const distinctNormalized = (vals, norm) => new Set(vals.filter(Boolean).map(norm).filter(Boolean)).size > 1;
+    const trimId = (v) => String(v).trim();
+    const hasInternalIdentityConflict =
+      distinctNormalized([tokenWorkspaceId, accessWorkspaceId, idWorkspaceId], identityKey) ||
+      distinctNormalized([idTopEmail, idProfileEmail, accessTopEmail, accessProfileEmail], identityKey) ||
+      distinctNormalized([accessChatgptUserId, idChatgptUserId], trimId) ||
+      distinctNormalized([accessPlainUserId, idPlainUserId], trimId) ||
+      distinctNormalized([accessUserId, idUserId], trimId) ||
+      distinctNormalized([accessPlan, idPlan], normalizePlan);
+
+    const hasApiKeyCreds = Boolean(text(raw.OPENAI_API_KEY) || text(raw.personal_access_token));
+    const authModeLower = String(raw.auth_mode ?? "").trim().toLowerCase();
+    const declaresOauth =
+      authModeLower.includes("chatgpt") ||
+      authModeLower.includes("oauth") ||
+      (raw.tokens !== undefined && raw.tokens !== null);
+    const hasMalformedIdToken =
+      rawIdToken !== undefined && rawIdToken !== null && rawIdToken !== "" && !idClaimsRaw;
+    const hasUsableOauthToken = Boolean(text(rawIdToken) || text(rawAccessToken));
+    const hasJwtIdentityClaim = Boolean(email || userId || jwtWorkspaceId);
+    if (
+      hasMalformedIdToken ||
+      hasInternalIdentityConflict ||
+      (declaresOauth && (!hasUsableOauthToken || !hasJwtIdentityClaim)) ||
+      (!hasApiKeyCreds && !hasJwtIdentityClaim)
+    ) {
+      return { local: null, auth: { mtimeMs, readError: false, identityUnverified: true } };
+    }
+
     const local = {
       authFile: redactHomePath(authPath),
       authMode: raw?.auth_mode ?? null,
@@ -1254,7 +1654,7 @@ function readLocalCodexAuth() {
     const sessionIds = new Set([idClaims.sid, idClaims.session_id, accessClaims.sid, accessClaims.session_id]
       .map(text).filter(Boolean));
     const auth = {
-      mtimeMs, loginAtMs, lastRefreshMs,
+      mtimeMs, size, rawDigest, loginAtMs, lastRefreshMs,
       oauth: Boolean(workspaceAccountId && (userId || local.email) && (id_token || access_token) &&
         !raw.OPENAI_API_KEY && !raw.personal_access_token),
       refreshedAtMs: Math.max(lastRefreshMs, loginAtMs ? timestampMs(accessClaims.iat) || 0 : 0),
@@ -1270,7 +1670,7 @@ function readLocalCodexAuth() {
     };
     return { local, auth };
   } catch {
-    return { local: null, auth: { mtimeMs } };
+    return { local: null, auth: { mtimeMs, readError: true } };
   }
 }
 
@@ -1291,7 +1691,7 @@ function timestampMs(value, assumeUtc = false) {
 
 function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
   const stem = platform === "antigravity_ide" ? "antigravity" : platform.replace(/-/g, "_");
-  const current = readCockpitCurrentAccountId(cockpitDir, platform);
+  const codexSummaries = new Map();
   const { local, auth } = platform === "codex" ? readLocalCodexAuth() : { local: null, auth: null };
   const times = new Map();
   const timeSignals = new Map();
@@ -1302,60 +1702,124 @@ function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
     times.set(key, ms);
     timeSignals.set(key, signal);
   }
-  function readDb(name, inspect) {
+  // Each database has one read transaction per snapshot. Derive operational
+  // identity and post-error evidence from the same rows, including legacy schemas.
+  function readDb(name, state, inspect) {
     const file = path.join(cockpitDir, name);
-    if (!fs.existsSync(file)) return;
-    const db = new DatabaseSync(file, { readOnly: true });
     try {
-      inspect(db);
-    } finally {
-      db.close();
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) return;
+      state.exists = true;
+      if (!stat.isFile()) throw new Error("Invalid Cockpit database file.");
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        db.exec("BEGIN");
+        inspect(db);
+        db.exec("COMMIT");
+      } finally {
+        db.close();
+      }
+    } catch {
+      state.readError = true;
     }
   }
+  const dbState = () => ({ exists: false, readError: false, schemaRecognized: false });
+  const sha256Text = (val) => crypto.createHash("sha256").update(String(val)).digest("hex");
+
+  const providerFile = "provider_current_accounts.sqlite";
+  const strictProviderCurrent = { ...dbState(), currentId: null };
+  readDb(providerFile, strictProviderCurrent, (db) => {
+    const cols = db.prepare("PRAGMA table_info(current_refs)").all().map((c) => c.name);
+    if (!cols.includes("platform") || !cols.includes("account_id")) return;
+    strictProviderCurrent.schemaRecognized = true;
+    const refs = db.prepare("SELECT account_id FROM current_refs WHERE platform = ? LIMIT 2").all(platform);
+    const id = normalizeAccountId(refs[0]?.account_id);
+    if (refs.length > 1 || (refs[0]?.account_id != null && !id)) strictProviderCurrent.readError = true;
+    strictProviderCurrent.currentId = id;
+  });
+
   let indexId = null;
   let indexSource = `${stem}_accounts.sqlite`;
-  readDb(`${stem}_accounts.sqlite`, (db) => {
+  const strictPlatformSqlite = { ...dbState(), rawStateDigest: null, summariesDigest: null };
+  readDb(indexSource, strictPlatformSqlite, (db) => {
+    const idxCols = db.prepare("PRAGMA table_info(account_index_state)").all().map((c) => c.name);
     const columns = db.prepare("PRAGMA table_info(summaries)").all().map((c) => c.name);
-    if (columns.includes("last_used")) {
-      const id = columns.includes("account_id") ? "account_id" : columns.includes("id") ? "id" : "NULL";
-      for (const row of db.prepare(`SELECT ${id} AS key, last_used FROM summaries`).iterate()) {
-        record("summaries.last_used", row.key ?? "", row.last_used);
+    const id = columns.includes("account_id") ? "account_id" : columns.includes("id") ? "id" : null;
+    const hasLastUsed = columns.includes("last_used");
+    const hasState = idxCols.includes("state");
+    strictPlatformSqlite.schemaRecognized = hasState || (!idxCols.length && Boolean(id && hasLastUsed));
+    if (hasState) {
+      const where = idxCols.includes("singleton") ? "WHERE singleton = 1" : "";
+      const states = db.prepare(`SELECT state FROM account_index_state ${where} LIMIT 2`).all();
+      if (states.length > 1) throw new Error("Ambiguous Cockpit account index.");
+      const raw = states[0]?.state;
+      if (raw != null) {
+        if (typeof raw !== "string") throw new Error("Invalid Cockpit account index.");
+        strictPlatformSqlite.rawStateDigest = sha256Text(raw);
+        if (raw) indexId = indexCurrentId(JSON.parse(raw));
       }
     }
-    try {
-      indexId = readPlatformSqliteIndexId(db);
-    } catch {
-      throw new Error("Cannot verify the Cockpit account index.");
+
+    const fields = ["last_used", "plan_type", "provider_user_id"].filter((key) => columns.includes(key));
+    if (!hasLastUsed && !(platform === "codex" && id && fields.length)) return;
+    const summaryPairs = [];
+    const query = `SELECT ${id || "NULL"} AS key, ${fields.join(", ")} FROM summaries`;
+    for (const row of db.prepare(query).iterate()) {
+      if (hasLastUsed) {
+        record("summaries.last_used", row.key ?? "", row.last_used);
+        summaryPairs.push([String(row.key ?? ""), row.last_used ?? null]);
+      }
+      const accountId = normalizeAccountId(row.key);
+      if (platform === "codex" && accountId) {
+        codexSummaries.set(accountId, {
+          planType: row.plan_type ? String(row.plan_type).toLowerCase() : null,
+          providerUserId: row.provider_user_id ? String(row.provider_user_id) : null,
+        });
+      }
+    }
+    if (hasLastUsed) {
+      summaryPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : String(a[1]).localeCompare(String(b[1]))));
+      strictPlatformSqlite.summariesDigest = sha256Text(JSON.stringify(summaryPairs));
     }
   });
-  if (!indexId) {
-    const indexJsonPath = path.join(cockpitDir, `${stem}_accounts`, "index.json");
-    if (fs.existsSync(indexJsonPath)) {
-      try {
-        indexId = indexCurrentId(readJsonFileSafely(indexJsonPath, "account index.json"));
-        indexSource = `${stem}_accounts/index.json`;
-      } catch {
-        throw new Error("Cannot verify the Cockpit account index.");
-      }
-    }
+
+  const useIndexJson = !indexId && !strictPlatformSqlite.readError;
+  const strictIndexJson = readIndexSnapshot(path.join(cockpitDir, `${stem}_accounts`, "index.json"), useIndexJson);
+  if (strictIndexJson.currentId) {
+    indexId = strictIndexJson.currentId;
+    indexSource = `${stem}_accounts/index.json`;
+  }
+  const useRootJson = !indexId && useIndexJson && !strictIndexJson.readError;
+  const strictRootIndexJson = readIndexSnapshot(path.join(cockpitDir, `${stem}_accounts.json`), useRootJson);
+  if (strictRootIndexJson.currentId) {
+    indexId = strictRootIndexJson.currentId;
+    indexSource = `${stem}_accounts.json`;
   }
   let historyCount = 0;
   let historyMaxSeq = 0;
-  readDb("switch_history.sqlite", (db) => {
+  const strictHistory = { ...dbState(), count: 0, maxSeq: 0, entriesDigest: null };
+  readDb("switch_history.sqlite", strictHistory, (db) => {
     const columns = db.prepare("PRAGMA table_info(history)").all().map((c) => c.name);
     if (!columns.includes("timestamp") || !columns.includes("scope")) return;
+    strictHistory.schemaRecognized = true;
     const seqExpr = columns.includes("sequence") ? "CAST(sequence AS INTEGER)" : "rowid";
     const history = db.prepare(`
-      SELECT timestamp, ${seqExpr} AS seq FROM history WHERE lower(trim(scope)) IN (?, ?)
+      SELECT timestamp, ${seqExpr} AS seq FROM history WHERE lower(trim(scope)) IN (?, ?) ORDER BY seq ASC, rowid ASC
     `);
     let latest = 0;
+    const historyEntries = [];
     for (const row of history.iterate(platform, stem)) {
       historyCount++;
       historyMaxSeq = Math.max(historyMaxSeq, row.seq ?? 0);
       latest = Math.max(latest, timestampMs(row.timestamp, true) || 0);
+      historyEntries.push([row.seq ?? null, row.timestamp ?? null]);
     }
+    strictHistory.count = historyCount;
+    strictHistory.maxSeq = historyMaxSeq;
+    strictHistory.entriesDigest = sha256Text(JSON.stringify(historyEntries));
     if (latest) times.set("history.timestamp:", latest);
   });
+  const diskTimes = [...times.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   if (accounts) {
     for (const a of accounts) {
       record("list.last_used", a.id, a.last_used);
@@ -1363,13 +1827,45 @@ function readPlatformSwitchActivity(cockpitDir, platform, accounts = null) {
       record("list.switchedAt", a.id, a.switchedAt);
     }
   }
+  const strictAuth = platform === "codex"
+    ? auth
+      ? {
+          exists: true,
+          readError: Boolean(auth.readError),
+          identityUnverified: Boolean(auth.identityUnverified),
+          mtimeMs: auth.mtimeMs ?? null,
+          size: auth.size ?? null,
+          rawDigest: auth.rawDigest ?? null,
+          session: auth.session ?? null,
+          rotation: auth.rotation ?? null,
+        }
+      : { exists: false, readError: false, identityUnverified: false }
+    : null;
+  const providerId = strictProviderCurrent.currentId;
+  const resolvedCurrent = {
+    currentId: providerId ?? indexId,
+    source: providerId ? providerFile : indexId ? indexSource : null,
+    readError: strictProviderCurrent.readError || strictPlatformSqlite.readError || strictHistory.readError ||
+      (useIndexJson && strictIndexJson.readError) || (useRootJson && strictRootIndexJson.readError),
+  };
   return {
-    current: !current.currentId && indexId
-      ? { currentId: indexId, source: indexSource, readError: Boolean(current.readError) }
-      : current,
-    indexId, historyCount, historyMaxSeq, local, auth, times, timeSignals,
+    current: resolvedCurrent,
+    indexId, codexSummaries, historyCount, historyMaxSeq, local, auth, times, timeSignals,
     listCurrent: accounts?.filter(listMarksCurrent).map((a) => normalizeAccountId(a.id)).sort(),
     latestSwitchAtIso: latestActivityIso(times, auth?.mtimeMs),
+    strictState: {
+      currentId: resolvedCurrent.currentId ?? null,
+      currentSource: resolvedCurrent.source ?? null,
+      currentReadError: Boolean(resolvedCurrent.readError),
+      indexId: indexId ?? null,
+      providerCurrent: strictProviderCurrent,
+      platformSqlite: strictPlatformSqlite,
+      indexJson: strictIndexJson,
+      rootIndexJson: strictRootIndexJson,
+      history: strictHistory,
+      auth: strictAuth,
+      diskTimes,
+    },
   };
 }
 
@@ -1397,7 +1893,7 @@ function isCodexRenewal(activity, baseline, opts) {
   // observed source and a refresh timestamp consistent with this file write.
   const sameSource = opts.fromWorkspaceId
     ? identityKey(local.workspaceAccountId) === identityKey(opts.fromWorkspaceId)
-    : opts.fromAccountId && identityKey(opts.fromAccountId) === identityKey(activity.current.currentId);
+    : opts.fromAccountId && normalizeAccountId(opts.fromAccountId) === normalizeAccountId(activity.current.currentId);
   // JWT auth_time has only second precision. A login in the observation
   // second could have happened after the read began.
   const observedSecond = Math.floor(opts.observedAtMs / 1000) * 1000;
@@ -1422,7 +1918,16 @@ function switchActivitySignals(activity, baseline, opts) {
   if (auth && (baseline ? auth.mtimeMs !== baseline.auth?.mtimeMs : auth.mtimeMs > observedAtMs) &&
       !isCodexRenewal(activity, baseline, opts)) signals.add("auth.mtimeMs");
   if (baseline?.auth?.session && auth?.session && baseline.auth.session !== auth.session) signals.add("auth.session");
-  if (activity?.current?.readError || baseline?.current?.readError) signals.add("identity_unverified");
+  if (
+    activity?.current?.readError ||
+    baseline?.current?.readError ||
+    activity?.auth?.readError ||
+    baseline?.auth?.readError ||
+    activity?.auth?.identityUnverified ||
+    baseline?.auth?.identityUnverified
+  ) {
+    signals.add("identity_unverified");
+  }
   if (credentialsRegressed(baseline?.auth, auth)) signals.add("identity_unverified");
   const observedSecond = Math.floor(observedAtMs / 1000) * 1000;
   for (const [key, ms] of activity.times) {
@@ -1506,17 +2011,34 @@ function compactObject(obj) {
   return out;
 }
 
+const ALLOWED_QUOTA_STATUSES = new Set(["available", "stale"]);
+
+function normalizeQuotaStatus(raw) {
+  if (typeof raw !== "string") return "unknown";
+  const normalized = raw.trim().toLowerCase();
+  return normalized || "unknown";
+}
+
+function isUnverifiedQuotaStatus(status) {
+  return typeof status !== "string" || !ALLOWED_QUOTA_STATUSES.has(status.trim().toLowerCase());
+}
+
 function evaluatePlatformQuota(platform, quotaResp, nowSec) {
   const snap = quotaResp?.quota ?? quotaResp ?? {};
-  const status = snap?.status ?? "unknown";
+  const status = normalizeQuotaStatus(snap?.status);
   const updatedAt = normalizeEpochSec(snap?.updatedAt);
   const data = snap?.data ?? null;
 
   const rawWindows = [];
   let resetCreditsAvailable = null;
   let resetCardExpiresAt = null;
-  let explicitBlocked = status === "failed" || status === "unavailable" || status === "unknown";
+  let explicitBlocked = isUnverifiedQuotaStatus(status);
+  let accountForbidden = false;
+  let rateLimited = false;
+  let windowParseError = false;
   let creditOnly = false;
+  let clientCreditFlagsKnown = false;
+  let clientCreditFlagsOmitted = false;
   const summaryStale = status === "stale" || snap.summaryStale === true || snap.summary_stale === true ||
     data?.summaryStale === true || data?.summary_stale === true;
   const extraCreditItems = [];
@@ -1529,6 +2051,7 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
     const parsed = parseFiniteNum(remainingPercentRaw);
     if (parsed === null) {
       explicitBlocked = true;
+      windowParseError = true;
       return;
     }
     const clamped = Math.max(0, Math.min(100, parsed));
@@ -1540,6 +2063,7 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
     const parsed = parseFiniteNum(usedPercentRaw);
     if (parsed === null) {
       explicitBlocked = true;
+      windowParseError = true;
       return;
     }
     addWindow(name, 100 - parsed, resetAtRaw);
@@ -1554,6 +2078,7 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
     }
     if ((numRaw !== undefined && numRaw !== null && num === null) || (denRaw !== undefined && denRaw !== null && den === null)) {
       explicitBlocked = true;
+      windowParseError = true;
     }
     return false;
   };
@@ -1587,19 +2112,21 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
   };
 
   const inspectOverageObject = (kind, raw) => {
-    if (raw === null || raw === undefined || raw === false) return;
+    if (raw === null || raw === undefined) return "unknown";
+    if (raw === false) return "clear";
     if (raw === true) {
       addExtraCredit({ kind, enabled: true }, { autoFallback: true, actionable: true });
-      return;
+      return "armed";
     }
     const directNum = parseFiniteNum(raw);
     if (directNum !== null) {
       if (directNum > 0) {
         addExtraCredit({ kind, amount: directNum }, { autoFallback: true, actionable: true, recordedUsage: true });
+        return "armed";
       }
-      return;
+      return "clear";
     }
-    if (typeof raw !== "object") return;
+    if (typeof raw !== "object" || Array.isArray(raw)) return "unknown";
     const enabled =
       raw.enabled === true || raw.isEnabled === true || raw.is_enabled === true
         ? true
@@ -1648,16 +2175,20 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
         { autoFallback: hasRemainingBudget, actionable: hasRemainingBudget, recordedUsage: hasRecordedUsage },
       );
     }
+    if (hasRemainingBudget) return "armed";
+    if (enabled === false || explicitlyDepleted || (limitAmount !== null && limitAmount <= 0)) return "clear";
+    return "unknown";
   };
 
   const inspectCreditPool = (kind, raw, { forceDisableAutoFallback = false } = {}) => {
-    if (raw === null || raw === undefined || raw === false) return;
+    if (raw === null || raw === undefined) return "unknown";
+    if (raw === false) return "clear";
     if (raw === true) {
       addExtraCredit(
         { kind, enabled: true },
         { autoFallback: !forceDisableAutoFallback, actionable: true },
       );
-      return;
+      return forceDisableAutoFallback ? "clear" : "armed";
     }
     const directNum = parseFiniteNum(raw);
     if (directNum !== null) {
@@ -1666,18 +2197,23 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
           { kind, remaining: directNum },
           { autoFallback: !forceDisableAutoFallback, actionable: true },
         );
+        return forceDisableAutoFallback ? "clear" : "armed";
       }
-      return;
+      return "clear";
     }
     if (Array.isArray(raw)) {
+      if (raw.length === 0) return "unknown";
       let totalRem = 0;
       let anyEnabled = false;
       let anyAutoFallback = false;
+      let allEntriesClear = true;
       for (const entry of raw) {
-        if (typeof entry === "number" && Number.isFinite(entry) && entry > 0) {
-          totalRem += entry;
-          if (!forceDisableAutoFallback) anyAutoFallback = true;
-        } else if (entry && typeof entry === "object") {
+        if (typeof entry === "number" && Number.isFinite(entry)) {
+          if (entry > 0) {
+            totalRem += entry;
+            if (!forceDisableAutoFallback) anyAutoFallback = true;
+          }
+        } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
           const disabled =
             forceDisableAutoFallback ||
             entry.enabled === false ||
@@ -1689,6 +2225,7 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
               ? Math.max(0, parseFiniteNum(entry.total) - parseFiniteNum(entry.used))
               : null);
           const depleted = rem !== null && rem <= 0 && entry.unlimited !== true;
+          const hasCreditsFalse = entry.hasCredits === false || entry.has_credits === false;
           if (rem !== null && rem > 0) {
             totalRem += rem;
             if (!disabled) anyAutoFallback = true;
@@ -1697,6 +2234,11 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
             anyEnabled = true;
             anyAutoFallback = true;
           }
+          if (!(disabled || depleted || (hasCreditsFalse && entry.unlimited !== true))) {
+            allEntriesClear = false;
+          }
+        } else {
+          allEntriesClear = false;
         }
       }
       if (totalRem > 0 || anyEnabled) {
@@ -1705,12 +2247,14 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
           { autoFallback: anyAutoFallback, actionable: true },
         );
       }
-      return;
+      if (anyAutoFallback) return "armed";
+      return allEntriesClear ? "clear" : "unknown";
     }
-    if (typeof raw !== "object") return;
+    if (typeof raw !== "object") return "unknown";
     const disabled =
       forceDisableAutoFallback || raw.enabled === false || raw.isEnabled === false || raw.is_enabled === false;
     const hasCredits = raw.hasCredits === true || raw.has_credits === true;
+    const hasCreditsFalse = raw.hasCredits === false || raw.has_credits === false;
     const unlimited = raw.unlimited === true;
     const enabled = raw.enabled === true || raw.isEnabled === true || raw.is_enabled === true;
     const used = parseFiniteNum(raw.used ?? raw.usedCredits ?? raw.used_credits);
@@ -1734,17 +2278,98 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
         },
         { autoFallback: !disabled, actionable: true, recordedUsage: used !== null && used > 0 },
       );
-    } else if (used !== null && used > 0) {
+      return disabled ? "clear" : "armed";
+    }
+    if (used !== null && used > 0) {
       addExtraCredit(
         { kind, enabled: disabled ? false : enabled || null, balance, total, used },
         { autoFallback: false, actionable: false, recordedUsage: true },
       );
     }
+    if (disabled || explicitlyDepleted || (hasCreditsFalse && !unlimited)) return "clear";
+    return "unknown";
   };
 
+  const isPlainObject = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const requireWindowContainer = (v) => {
+    if (v === undefined || v === null) return null;
+    if (!isPlainObject(v)) {
+      explicitBlocked = true;
+      windowParseError = true;
+      return null;
+    }
+    return v;
+  };
+  const inspectExtraUsageAliases = (kind, obj) => {
+    if (!isPlainObject(obj)) return [];
+    const hasCamel = Object.prototype.hasOwnProperty.call(obj, "extraUsage") && obj.extraUsage !== undefined;
+    const hasSnake = Object.prototype.hasOwnProperty.call(obj, "extra_usage") && obj.extra_usage !== undefined;
+    const evidences = [];
+    if (hasCamel) evidences.push(inspectOverageObject(kind, obj.extraUsage));
+    if (hasSnake) {
+      const samePayload = hasCamel && isDeepStrictEqual(obj.extraUsage, obj.extra_usage);
+      if (!samePayload) evidences.push(inspectOverageObject(kind, obj.extra_usage));
+    }
+    return evidences;
+  };
+
+  const inspectDualSource = (inspector, kind, primary, secondary) => {
+    const hasPrimary = primary !== undefined;
+    const hasSecondary = secondary !== undefined;
+    if (hasPrimary) inspector(kind, primary);
+    if (hasSecondary) {
+      const same = hasPrimary && isDeepStrictEqual(primary, secondary);
+      if (!same) inspector(kind, secondary);
+    }
+  };
+
+  const addCopilotStyleWindows = (winRaw, resetDate) => {
+    const w = requireWindowContainer(winRaw) || {};
+    const seenKeys = new Set();
+    for (const [k, v] of Object.entries(w)) {
+      if (v === undefined || v === null) continue;
+      if (!isPlainObject(v)) {
+        explicitBlocked = true;
+        windowParseError = true;
+        continue;
+      }
+      const beforeLen = rawWindows.length;
+      const hasRemPct = v.remainingPercent !== undefined && v.remainingPercent !== null;
+      const hasRemNum = v.remaining !== undefined && v.remaining !== null;
+      const hasEntNum = v.entitlement !== undefined && v.entitlement !== null;
+      const remPct = parseFiniteNum(v.remainingPercent);
+      const remNum = parseFiniteNum(v.remaining);
+      const entNum = parseFiniteNum(v.entitlement);
+      if ((hasRemPct && remPct === null) || (hasRemNum && remNum === null) || (hasEntNum && entNum === null)) {
+        explicitBlocked = true;
+        windowParseError = true;
+      } else if (v.hasQuota === false) {
+        addWindow(k, 0, resetDate);
+      } else if (v.unlimited === true) {
+        addWindow(k, 100, resetDate);
+      } else if (remPct !== null) {
+        addWindow(k, remPct, resetDate);
+      } else if (remNum !== null && entNum !== null && entNum > 0) {
+        addWindow(k, (remNum / entNum) * 100, resetDate);
+      } else if (remNum !== null) {
+        addWindow(k, remNum > 0 ? 100 : 0, resetDate);
+      }
+      if (rawWindows.length > beforeLen) seenKeys.add(k.toLowerCase());
+    }
+    return seenKeys;
+  };
+
+  if (quotaResp?.rateLimit?.status === "rate_limited") {
+    rateLimited = true;
+    explicitBlocked = true;
+  }
+
   if (data && typeof data === "object") {
+    if (data.forbidden === true) {
+      accountForbidden = true;
+      explicitBlocked = true;
+    }
     if (
-      data.forbidden === true ||
       data.exhausted === true ||
       data.ordinaryUsageAllowed === false ||
       (typeof data.rateLimitReachedType === "string" && data.rateLimitReachedType.trim().length > 0)
@@ -1753,45 +2378,110 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
     }
 
     if (platform === "codex") {
-      if (data.hourly) addWindow("hourly", data.hourly.remainingPercent, data.hourly.resetAt);
-      if (data.weekly) addWindow("weekly", data.weekly.remainingPercent, data.weekly.resetAt);
+      const hourly = requireWindowContainer(data.hourly);
+      const weekly = requireWindowContainer(data.weekly);
+      if (hourly) addWindow("hourly", hourly.remainingPercent, hourly.resetAt);
+      if (weekly) addWindow("weekly", weekly.remainingPercent, weekly.resetAt);
       inspectResetCredits(data);
-      inspectCreditPool("codex_credits", data.credits);
-      inspectOverageObject("codex_extra_usage", data.extraUsage ?? data.extra_usage);
-      inspectOverageObject("codex_overage", data.overage);
-      if (rawWindows.length === 0 && data.providerUsage) {
-        const pu = data.providerUsage;
-        const puRem = parseFiniteNum(pu.remaining);
-        const puLimit = parseFiniteNum(pu.quotaLimit);
-        const puBal = parseFiniteNum(pu.balance);
-        const hasPaidBalance =
-          pu.quotaUnlimited === true ||
-          (puRem !== null && puRem > 0) ||
-          (puBal !== null && puBal > 0);
-        creditOnly = true;
-        if (hasPaidBalance) {
-          addExtraCredit(
-            {
-              kind: "provider_balance",
-              unlimited: pu.quotaUnlimited === true || null,
-              remaining: puRem,
-              quotaLimit: puLimit,
-              balance: puBal,
-            },
-            { autoFallback: true, actionable: true },
-          );
+      const hasCreditsKey = Object.prototype.hasOwnProperty.call(data, "credits") && data.credits !== undefined;
+      const hasOverageKey = Object.prototype.hasOwnProperty.call(data, "overage") && data.overage !== undefined;
+      const hasProviderUsageKey =
+        Object.prototype.hasOwnProperty.call(data, "providerUsage") && data.providerUsage !== undefined;
+
+      const presentEvidences = [];
+      if (hasCreditsKey) presentEvidences.push(inspectCreditPool("codex_credits", data.credits));
+      presentEvidences.push(...inspectExtraUsageAliases("codex_extra_usage", data));
+      if (hasOverageKey) presentEvidences.push(inspectOverageObject("codex_overage", data.overage));
+
+      if (hasProviderUsageKey) {
+        let providerUsageEvidence = "unknown";
+        if (rawWindows.length === 0 && !windowParseError && isPlainObject(data.providerUsage)) {
+          const pu = data.providerUsage;
+          const puLimit = parseFiniteNum(pu.quotaLimit);
+          const puUsed = parseFiniteNum(pu.quotaUsed);
+          const puRem =
+            parseFiniteNum(pu.remaining ?? pu.quotaRemaining) ??
+            (puLimit !== null && puLimit > 0 && puUsed !== null ? Math.max(0, puLimit - puUsed) : null);
+          const puBal = parseFiniteNum(pu.balance);
+          const hasPaidBalance =
+            pu.quotaUnlimited === true ||
+            (puRem !== null && puRem > 0) ||
+            (puBal !== null && puBal > 0);
+          const hasExplicitZeroBalance =
+            pu.quotaUnlimited !== true &&
+            ((puRem !== null && puRem <= 0) || (puBal !== null && puBal <= 0));
+          if (hasPaidBalance) {
+            creditOnly = true;
+            providerUsageEvidence = "armed";
+            addExtraCredit(
+              {
+                kind: "provider_balance",
+                unlimited: pu.quotaUnlimited === true || null,
+                remaining: puRem,
+                quotaLimit: puLimit,
+                balance: puBal,
+              },
+              { autoFallback: true, actionable: true },
+            );
+          } else if (hasExplicitZeroBalance) {
+            creditOnly = true;
+            providerUsageEvidence = "clear";
+          }
         }
+        presentEvidences.push(providerUsageEvidence);
       }
-    } else if (platform === "claude_manager") {
-      if (data.fiveHour) addUsedPercentWindow("fiveHour", data.fiveHour.usedPercent, data.fiveHour.resetAt);
-      if (data.sevenDay) addUsedPercentWindow("sevenDay", data.sevenDay.usedPercent, data.sevenDay.resetAt);
-      if (data.sevenDaySonnet) addUsedPercentWindow("sevenDaySonnet", data.sevenDaySonnet.usedPercent, data.sevenDaySonnet.resetAt);
+
+      clientCreditFlagsOmitted = presentEvidences.length === 0;
+      if (
+        presentEvidences.includes("armed") ||
+        (presentEvidences.length > 0 && presentEvidences.every((ev) => ev === "clear"))
+      ) {
+        clientCreditFlagsKnown = true;
+      }
+    } else if (platform === "gemini_desktop") {
+      const fiveHour = requireWindowContainer(data.fiveHour);
+      const weekly = requireWindowContainer(data.weekly);
+      const addGeminiWindow = (name, win) => {
+        if (!win) return;
+        if (win.usedPercent !== undefined && win.usedPercent !== null) {
+          addUsedPercentWindow(name, win.usedPercent, win.resetAt);
+        } else if (win.remaining !== undefined || win.cap !== undefined) {
+          if (!addRatioWindow(name, win.remaining, win.cap, win.resetAt)) {
+            const rem = parseFiniteNum(win.remaining);
+            if (!windowParseError && rem !== null && (win.cap === undefined || win.cap === null)) {
+              addWindow(name, rem > 0 ? 100 : 0, win.resetAt);
+            }
+          }
+        }
+      };
+      addGeminiWindow("fiveHour", fiveHour);
+      addGeminiWindow("weekly", weekly);
       inspectResetCredits(data);
-      inspectOverageObject("claude_extra_usage", data.extraUsage ?? data.extra_usage);
+      inspectCreditPool("gemini_overage_credits", data.overageCreditsRemaining);
+      inspectExtraUsageAliases("gemini_extra_usage", data);
+      inspectOverageObject("gemini_overage", data.overage);
+      if (data.credits !== undefined) inspectCreditPool("gemini_credits", data.credits);
+    } else if (platform === "claude_manager") {
+      const fiveHour = requireWindowContainer(data.fiveHour);
+      const sevenDay = requireWindowContainer(data.sevenDay);
+      const sevenDaySonnet = requireWindowContainer(data.sevenDaySonnet);
+      if (fiveHour) addUsedPercentWindow("fiveHour", fiveHour.usedPercent, fiveHour.resetAt);
+      if (sevenDay) addUsedPercentWindow("sevenDay", sevenDay.usedPercent, sevenDay.resetAt);
+      if (sevenDaySonnet) addUsedPercentWindow("sevenDaySonnet", sevenDaySonnet.usedPercent, sevenDaySonnet.resetAt);
+      inspectResetCredits(data);
+      inspectExtraUsageAliases("claude_extra_usage", data);
       inspectOverageObject("claude_overage_limit", data.overageSpendLimit);
     } else if (platform === "antigravity" || platform === "antigravity_ide") {
-      if (Array.isArray(data.models) && data.models.length > 0) {
+      if (data.models !== undefined && data.models !== null && !Array.isArray(data.models)) {
+        explicitBlocked = true;
+        windowParseError = true;
+      } else if (Array.isArray(data.models) && data.models.length > 0) {
         for (const m of data.models) {
+          if (!isPlainObject(m)) {
+            explicitBlocked = true;
+            windowParseError = true;
+            continue;
+          }
           const hasRemPct = m?.remainingPercent !== undefined && m?.remainingPercent !== null;
           const hasPctField = m?.percentage !== undefined && m?.percentage !== null;
           const hasRemFrac = m?.remaining_fraction !== undefined && m?.remaining_fraction !== null;
@@ -1800,6 +2490,7 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
           const remFrac = parseFiniteNum(m?.remaining_fraction);
           if ((hasRemPct && remPct === null) || (hasPctField && pctField === null) || (hasRemFrac && remFrac === null)) {
             explicitBlocked = true;
+            windowParseError = true;
             continue;
           }
           let pct =
@@ -1824,68 +2515,88 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
       inspectCreditPool("antigravity_ai_credits", data.credits, { forceDisableAutoFallback: g1Disabled });
       inspectCreditPool("antigravity_ai_credits", data.aiCredits, { forceDisableAutoFallback: g1Disabled });
       inspectCreditPool("antigravity_g1_credits", data.g1Credits, { forceDisableAutoFallback: g1Disabled });
+      inspectExtraUsageAliases("antigravity_extra_usage", data);
       if (data.useG1Credits === true && !hasExplicitCreditPoolField) {
         addExtraCredit({ kind: "antigravity_g1_credits", enabled: true }, { autoFallback: true, actionable: true });
       }
     } else if (platform === "windsurf") {
-      const p = data.plan || {};
+      const p = requireWindowContainer(data.plan) || {};
       addWindow("daily", p.dailyRemainingPercent, p.dailyResetAt);
       addWindow("weekly", p.weeklyRemainingPercent, p.weeklyResetAt);
-      if (rawWindows.length === 0 && p.promptCredits) {
-        if (!addRatioWindow("promptCredits", p.promptCredits.remaining, p.promptCredits.total, data.resetDate)) {
-          addRatioWindow("promptCredits", p.promptCredits.used, p.promptCredits.total, data.resetDate, { invertUsed: true });
+      const pc = requireWindowContainer(p.promptCredits);
+      const fc = requireWindowContainer(p.flowCredits);
+      if (rawWindows.length === 0 && !windowParseError) {
+        if (pc) {
+          if (!addRatioWindow("promptCredits", pc.remaining, pc.total, data.resetDate)) {
+            addRatioWindow("promptCredits", pc.used, pc.total, data.resetDate, { invertUsed: true });
+          }
+        }
+        if (fc) {
+          if (!addRatioWindow("flowCredits", fc.remaining, fc.total, data.resetDate)) {
+            addRatioWindow("flowCredits", fc.used, fc.total, data.resetDate, { invertUsed: true });
+          }
         }
       }
-      inspectCreditPool("windsurf_flex_credits", p.flexCredits ?? data.flexCredits);
-      inspectCreditPool("windsurf_addon_credits", p.addOnCredits ?? data.addOnCredits);
-      inspectOverageObject("windsurf_overage", data.overage ?? p.overage);
+      if (rawWindows.length === 0 && !windowParseError && data.windows !== undefined && data.windows !== null) {
+        addCopilotStyleWindows(data.windows, data.resetDate);
+      }
+      inspectDualSource(inspectCreditPool, "windsurf_flex_credits", p.flexCredits, data.flexCredits);
+      inspectDualSource(inspectCreditPool, "windsurf_addon_credits", p.addOnCredits, data.addOnCredits);
+      inspectDualSource(inspectCreditPool, "windsurf_overage_balance", p.overageBalanceMicros, data.overageBalanceMicros);
+      inspectDualSource(inspectOverageObject, "windsurf_overage", data.overage, p.overage);
+      inspectExtraUsageAliases("windsurf_extra_usage", data);
+      const seenWindsurfExtra = [data.extraUsage, data.extra_usage].filter((v) => v !== undefined);
+      for (const candidate of [p.extraUsage, p.extra_usage]) {
+        if (candidate !== undefined && !seenWindsurfExtra.some((s) => isDeepStrictEqual(s, candidate))) {
+          seenWindsurfExtra.push(candidate);
+          inspectOverageObject("windsurf_extra_usage", candidate);
+        }
+      }
     } else if (platform === "github-copilot") {
-      const w = data.windows || {};
-      const seenKeys = new Set();
-      for (const [k, v] of Object.entries(w)) {
-        if (!v || typeof v !== "object") continue;
-        const beforeLen = rawWindows.length;
-        const remPct = parseFiniteNum(v.remainingPercent);
-        const remNum = parseFiniteNum(v.remaining);
-        const entNum = parseFiniteNum(v.entitlement);
-        if (v.hasQuota === false) addWindow(k, 0, data.resetDate);
-        else if (v.unlimited === true) addWindow(k, 100, data.resetDate);
-        else if (remPct !== null) addWindow(k, remPct, data.resetDate);
-        else if (remNum !== null && entNum !== null && entNum > 0) {
-          addWindow(k, (remNum / entNum) * 100, data.resetDate);
-        } else if (remNum !== null) {
-          addWindow(k, remNum > 0 ? 100 : 0, data.resetDate);
-        } else if (v.remainingPercent !== undefined || v.remaining !== undefined) {
-          explicitBlocked = true;
-        }
-        if (rawWindows.length > beforeLen) seenKeys.add(k.toLowerCase());
-      }
-      if (data.limited && typeof data.limited === "object") {
-        for (const [k, remRaw] of Object.entries(data.limited)) {
+      const seenKeys = addCopilotStyleWindows(data.windows, data.resetDate);
+      const lim = requireWindowContainer(data.limited);
+      if (lim) {
+        for (const [k, remRaw] of Object.entries(lim)) {
           const rem = parseFiniteNum(remRaw);
           if (rem !== null && !seenKeys.has(k.toLowerCase())) {
             addWindow(`limited_${k}`, rem > 0 ? 100 : 0, data.limitedResetAt ?? data.resetDate);
           } else if (remRaw !== undefined && remRaw !== null && rem === null && !seenKeys.has(k.toLowerCase())) {
             explicitBlocked = true;
+            windowParseError = true;
           }
         }
       }
       inspectOverageObject("copilot_overage", data.overage);
-      inspectOverageObject("copilot_extra_usage", data.extraUsage);
+      inspectExtraUsageAliases("copilot_extra_usage", data);
       inspectOverageObject("pay_as_you_go", data.payAsYouGoAmount);
       inspectCreditPool("copilot_credits", data.credits);
     } else if (platform === "cursor") {
-      if (data.plan) addUsedPercentWindow("plan", data.plan.usedPercent, data.plan.resetDate);
+      const plan = requireWindowContainer(data.plan);
+      if (plan) addUsedPercentWindow("plan", plan.usedPercent, plan.resetDate);
       inspectOverageObject("cursor_on_demand", data.onDemand);
       inspectOverageObject("cursor_usage_based", data.usageBased);
-      inspectOverageObject("cursor_extra_usage", data.extraUsage);
+      inspectExtraUsageAliases("cursor_extra_usage", data);
       inspectOverageObject("cursor_overage", data.overage);
       inspectOverageObject("cursor_spend", data.spend);
     } else if (platform === "kiro" || platform.startsWith("qoder")) {
-      const c = data.credits || {};
+      const c = requireWindowContainer(data.credits) || {};
+      const hasUsedPct = c.usedPercent !== undefined && c.usedPercent !== null;
+      const hasRem = c.remaining !== undefined && c.remaining !== null;
+      const hasUsed = c.used !== undefined && c.used !== null;
+      const hasTotal = c.total !== undefined && c.total !== null;
       const cUsedPct = parseFiniteNum(c.usedPercent);
       const cRem = parseFiniteNum(c.remaining);
-      if (cUsedPct !== null) {
+      const cUsed = parseFiniteNum(c.used);
+      const cTotal = parseFiniteNum(c.total);
+      if (
+        (hasUsedPct && cUsedPct === null) ||
+        (hasRem && cRem === null) ||
+        (hasUsed && cUsed === null) ||
+        (hasTotal && cTotal === null)
+      ) {
+        explicitBlocked = true;
+        windowParseError = true;
+      } else if (cUsedPct !== null) {
         addWindow("credits", 100 - cUsedPct, data.resetAt);
       } else if (addRatioWindow("credits", c.remaining, c.total, data.resetAt)) {
         // parsed
@@ -1893,44 +2604,106 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
         // parsed
       } else if (cRem !== null) {
         addWindow("credits", cRem > 0 ? 100 : 0, data.resetAt);
-      } else if (c.usedPercent !== undefined || c.remaining !== undefined) {
-        explicitBlocked = true;
       }
       inspectCreditPool("bonus_credits", data.bonus);
       inspectOverageObject("overage", data.overage);
-      inspectOverageObject("extra_usage", data.extraUsage);
-    } else if (platform === "zcode") {
+      inspectExtraUsageAliases("extra_usage", data);
+    } else if (platform === "zcode" || platform === "t3code") {
       if (!addRatioWindow("quota", data.remaining, data.total, data.resetAt)) {
-        addRatioWindow("quota", data.used, data.total, data.resetAt, { invertUsed: true });
+        if (!addRatioWindow("quota", data.used, data.total, data.resetAt, { invertUsed: true })) {
+          const hasRem = data.remaining !== undefined && data.remaining !== null;
+          const rem = parseFiniteNum(data.remaining);
+          if (hasRem && rem === null) {
+            explicitBlocked = true;
+            windowParseError = true;
+          } else if (!windowParseError && rem !== null && (data.total === undefined || data.total === null)) {
+            addWindow("quota", rem > 0 ? 100 : 0, data.resetAt);
+          }
+        }
       }
       inspectOverageObject("overage", data.overage);
-      inspectOverageObject("extra_usage", data.extraUsage);
+      inspectExtraUsageAliases("extra_usage", data);
       inspectOverageObject("pay_as_you_go", data.payAsYouGoAmount);
       inspectCreditPool("extra_credits", data.credits);
     } else if (platform === "zed") {
-      const ts = data.tokenSpend || {};
+      const ts = requireWindowContainer(data.tokenSpend) || {};
       if (!addRatioWindow("tokenSpend", ts.remainingCents, ts.limitCents, data.billingPeriodEndAt)) {
         addRatioWindow("tokenSpend", ts.usedCents, ts.limitCents, data.billingPeriodEndAt, { invertUsed: true });
       }
       inspectOverageObject("overage", data.overage);
-      inspectOverageObject("extra_usage", data.extraUsage);
+      inspectExtraUsageAliases("extra_usage", data);
       inspectOverageObject("pay_as_you_go", data.payAsYouGoAmount);
       inspectCreditPool("extra_credits", data.credits);
     } else if (platform.startsWith("trae")) {
-      const b = data.basic || {};
+      const b = requireWindowContainer(data.basic) || {};
       if (!addRatioWindow("basic", b.remaining, b.total, data.planResetAt ?? data.resetDate)) {
         addRatioWindow("basic", b.used, b.total, data.planResetAt ?? data.resetDate, { invertUsed: true });
       }
       inspectOverageObject("pay_as_you_go", data.payAsYouGoAmount);
       inspectCreditPool("bonus_credits", data.bonus);
+      inspectExtraUsageAliases("extra_usage", data);
     } else if (platform.startsWith("codebuddy") || platform.startsWith("workbuddy")) {
-      if (Array.isArray(data.packages)) {
+      let hasAddonPackage = false;
+      let addonUnverified = false;
+      if (data.packages !== undefined && data.packages !== null && !Array.isArray(data.packages)) {
+        explicitBlocked = true;
+        windowParseError = true;
+      } else if (Array.isArray(data.packages)) {
         for (const pkg of data.packages) {
-          addRatioWindow(pkg?.name || "package", pkg?.remaining, pkg?.total, pkg?.resetDate);
+          if (!isPlainObject(pkg)) {
+            explicitBlocked = true;
+            windowParseError = true;
+            continue;
+          }
+          const pkgReset = pkg?.resetDate ?? pkg?.resetAtMs ?? pkg?.expiresAtMs;
+          if (pkg?.group === "addon") {
+            hasAddonPackage = true;
+            const hasPkgRem = pkg?.remaining !== undefined && pkg?.remaining !== null;
+            const hasPkgTot = pkg?.total !== undefined && pkg?.total !== null;
+            const pkgRem = parseFiniteNum(pkg?.remaining);
+            const pkgTot = parseFiniteNum(pkg?.total);
+            if ((hasPkgRem && pkgRem === null) || (hasPkgTot && pkgTot === null)) {
+              explicitBlocked = true;
+              windowParseError = true;
+              addonUnverified = true;
+            }
+            const addonEvidence = inspectCreditPool("workbuddy_addon_credits", { total: pkg.total, remaining: pkg.remaining });
+            if (addonEvidence === "unknown") {
+              addonUnverified = true;
+            }
+            continue;
+          }
+          if (pkg?.unlimited === true) {
+            addWindow(pkg?.name || "package", 100, pkgReset);
+          } else if (!addRatioWindow(pkg?.name || "package", pkg?.remaining, pkg?.total, pkgReset)) {
+            const hasPkgRem = pkg?.remaining !== undefined && pkg?.remaining !== null;
+            const pkgRem = parseFiniteNum(pkg?.remaining);
+            if (hasPkgRem && pkgRem === null) {
+              explicitBlocked = true;
+              windowParseError = true;
+            } else if (!windowParseError && pkgRem !== null && (pkg?.total === undefined || pkg?.total === null)) {
+              addWindow(pkg?.name || "package", pkgRem > 0 ? 100 : 0, pkgReset);
+            }
+          }
+        }
+      }
+      if (rawWindows.length === 0 && !windowParseError) {
+        if (data.unlimited === true) {
+          addWindow("credits", 100, data.nextExpiryAtMs);
+        } else if (data.remainingCredits !== undefined && data.remainingCredits !== null) {
+          const remCredits = parseFiniteNum(data.remainingCredits);
+          if (remCredits === null) {
+            explicitBlocked = true;
+            windowParseError = true;
+          } else if (remCredits <= 0 && !addonUnverified) {
+            addWindow("credits", 0, data.nextExpiryAtMs);
+          } else if (!hasActionableExtraCredits && !hasAddonPackage && !addonUnverified) {
+            addWindow("credits", 100, data.nextExpiryAtMs);
+          }
         }
       }
       inspectOverageObject("overage", data.overage);
-      inspectOverageObject("extra_usage", data.extraUsage);
+      inspectExtraUsageAliases("extra_usage", data);
       inspectOverageObject("pay_as_you_go", data.payAsYouGoAmount);
       inspectCreditPool("extra_credits", data.credits);
     } else if (platform === "minimaxcode") {
@@ -1942,29 +2715,44 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
       const totalRem = parseFiniteNum(data.remaining);
       if ((hasPurchased && purchased === null) || (hasGifted && gifted === null) || (hasTotalRem && totalRem === null)) {
         explicitBlocked = true;
+        windowParseError = true;
       }
       if (purchased !== null && purchased > 0) {
         addExtraCredit({ kind: "purchased_credits", remaining: purchased }, { autoFallback: true, actionable: true });
       }
       if (gifted !== null) {
         addWindow("gifted", gifted > 0 ? 100 : 0, null);
-        if (gifted <= 0 && purchased !== null && purchased > 0) {
+        if (!windowParseError && gifted <= 0 && purchased !== null && purchased > 0) {
           creditOnly = true;
         }
       } else if (totalRem !== null && !hasGifted) {
-        if (purchased !== null && purchased > 0 && totalRem <= purchased) {
+        if (!windowParseError && purchased !== null && purchased > 0 && totalRem <= purchased) {
           creditOnly = true;
-        } else {
+        } else if (!windowParseError) {
           addWindow("credits", totalRem > 0 ? 100 : 0, null);
         }
-      } else if (purchased !== null && !hasGifted && !hasTotalRem) {
+      } else if (!windowParseError && purchased !== null && !hasGifted && !hasTotalRem) {
         creditOnly = true;
       }
+      inspectExtraUsageAliases("extra_usage", data);
     } else {
       // Generic schema support (grok & future Cockpit platforms): never synthesize 100% without window evidence
-      if (data.remainingPercent !== undefined) {
+      if (data.packages !== undefined && data.packages !== null) {
+        if (!Array.isArray(data.packages)) {
+          explicitBlocked = true;
+          windowParseError = true;
+        } else {
+          for (const pkg of data.packages) {
+            if (!isPlainObject(pkg)) {
+              explicitBlocked = true;
+              windowParseError = true;
+            }
+          }
+        }
+      }
+      if (data.remainingPercent !== undefined && data.remainingPercent !== null) {
         addWindow("quota", data.remainingPercent, data.resetAt ?? data.resetDate);
-      } else if (data.usedPercent !== undefined) {
+      } else if (data.usedPercent !== undefined && data.usedPercent !== null) {
         addUsedPercentWindow("quota", data.usedPercent, data.resetAt ?? data.resetDate);
       } else if (addRatioWindow("quota", data.remaining, data.total, data.resetAt ?? data.resetDate)) {
         // parsed
@@ -1972,11 +2760,12 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
         // parsed
       } else if (Array.isArray(data.packages) && data.packages.length > 0) {
         for (const pkg of data.packages) {
+          if (!isPlainObject(pkg)) continue;
           addRatioWindow(pkg?.name || "package", pkg?.remaining, pkg?.total, pkg?.resetDate ?? data.resetAt);
         }
       }
       inspectResetCredits(data);
-      inspectOverageObject("extra_usage", data.extraUsage ?? data.extra_usage);
+      inspectExtraUsageAliases("extra_usage", data);
       inspectOverageObject("overage", data.overage);
       inspectOverageObject("pay_as_you_go", data.payAsYouGoAmount);
       if (data.credits !== undefined) {
@@ -1985,8 +2774,8 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
     }
   }
 
-  // Across all platforms, an account with zero periodic plan windows and actionable extra Credits is credit-only
-  if (rawWindows.length === 0 && hasActionableExtraCredits) {
+  // Across all platforms, an account with zero periodic plan windows (and no window parse error) and actionable extra Credits is credit-only
+  if (rawWindows.length === 0 && !windowParseError && hasActionableExtraCredits) {
     creditOnly = true;
   }
 
@@ -2058,16 +2847,31 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
   deadlines.sort((a, b) => a.at - b.at);
   const nearestDeadline = deadlines[0] ?? null;
 
-  // Earliest recovery time when currently unusable: all zeroed windows must reset
+  // Earliest recovery time when currently unusable: all zeroed windows and active rate limits must reset
   let recoveryResetAt = null;
   let recoveryResetAtIncomplete = false;
-  if (!usable && rawWindows.length > 0) {
-    const zeroedWindows = rawWindows.filter((w) => w.remainingPercent <= 0);
-    const blockingResets = zeroedWindows
-      .filter((w) => typeof w.resetAt === "number")
-      .map((w) => w.resetAt);
-    if (zeroedWindows.length > 0 && blockingResets.length < zeroedWindows.length) {
-      recoveryResetAtIncomplete = true;
+  if (!usable) {
+    const blockingResets = [];
+    if (rawWindows.length > 0) {
+      const zeroedWindows = rawWindows.filter((w) => w.remainingPercent <= 0);
+      for (const w of zeroedWindows) {
+        if (typeof w.resetAt === "number") blockingResets.push(w.resetAt);
+        else recoveryResetAtIncomplete = true;
+      }
+    }
+    if (rateLimited) {
+      const rlEntries = Array.isArray(quotaResp?.rateLimit?.entries)
+        ? quotaResp.rateLimit.entries.filter((e) => e?.status === "rate_limited")
+        : [];
+      if (rlEntries.length === 0) {
+        recoveryResetAtIncomplete = true;
+      } else {
+        for (const entry of rlEntries) {
+          const resetSec = normalizeEpochSec(entry?.resetAtMs ?? entry?.resetAt);
+          if (typeof resetSec === "number") blockingResets.push(resetSec);
+          else recoveryResetAtIncomplete = true;
+        }
+      }
     }
     if (blockingResets.length > 0) {
       recoveryResetAt = Math.max(...blockingResets);
@@ -2081,6 +2885,9 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
     includedQuotaExhausted,
     creditOnly,
     creditProtectionTriggered,
+    ...(accountForbidden ? { accountForbidden: true } : {}),
+    ...(rateLimited ? { rateLimited: true } : {}),
+    ...(windowParseError ? { windowParseError: true } : {}),
     ...(summaryStale ? { summaryStale: true } : {}),
     ...(recoveryResetAtIncomplete ? { recoveryResetAtIncomplete: true } : {}),
     primaryRemainingPercent: primaryWindow?.remainingPercent ?? null,
@@ -2091,6 +2898,8 @@ function evaluatePlatformQuota(platform, quotaResp, nowSec) {
     resetCreditsAvailable,
     resetCardExpiresAt,
     extraCredits,
+    creditFlagsKnown: clientCreditFlagsKnown,
+    ...(platform === "codex" && !clientCreditFlagsKnown ? { creditFlagsOmitted: clientCreditFlagsOmitted } : {}),
     nearestDeadlineAt: nearestDeadline?.at ?? null,
     nearestDeadlineKind: nearestDeadline?.kind ?? null,
     secondsUntilNearestDeadline: nearestDeadline ? nearestDeadline.at - nowSec : null,
@@ -2178,18 +2987,22 @@ function walkRecentFiles(rootDir, cutoffMs, filterFn, out = [], depth = 0, error
   return out;
 }
 
-function readTailLines(filePath, size, maxBytes = 98_304) {
-  if (size <= 0) return [];
+function readTailWindow(filePath, size, maxBytes = 98_304) {
+  if (size <= 0) return { lines: [], truncated: false };
   const start = Math.max(0, size - maxBytes);
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.alloc(size - start);
     fs.readSync(fd, buf, 0, buf.length, start);
     const lines = buf.toString("utf8").split(/\r?\n/).filter(Boolean);
-    return start > 0 ? lines.slice(1) : lines;
+    return { lines: start > 0 ? lines.slice(1) : lines, truncated: start > 0 };
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function readTailLines(filePath, size, maxBytes = 98_304) {
+  return readTailWindow(filePath, size, maxBytes).lines;
 }
 
 function extractUuid(text) {
@@ -2199,62 +3012,106 @@ function extractUuid(text) {
 
 function inspectCodexRolloutState(fileInfo) {
   const threadId = extractUuid(fileInfo.name) || fileInfo.name;
-  const lines = readTailLines(fileInfo.full, fileInfo.size);
-  let state = "unknown";
-  let lastEvent = null;
-  let lastError = null;
-
   const terminalStates = new Set(["completed", "interrupted", "quota_exhausted", "error"]);
+  const formatRolloutError = (rawMsg) => {
+    const raw = String(rawMsg || "");
+    const sanitized = GLOBAL_PUBLIC_SAFE ? sanitizePayloadForPublic(raw) : redactSensitiveText(raw);
+    return sanitized.slice(0, 300);
+  };
+  const parseCodexLines = (lines) => {
+    let state = "unknown";
+    let lastEvent = null;
+    let lastError = null;
+    let parseFailures = 0;
+    let lastStateIdx = -1;
+    let lastParseFailIdx = -1;
 
-  for (const line of lines) {
-    try {
-      const ev = JSON.parse(line);
-      const top = ev?.type;
-      const sub = ev?.payload?.type;
-      lastEvent = sub ? `${top}:${sub}` : top;
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
+      try {
+        const ev = JSON.parse(line);
+        const top = ev?.type;
+        const sub = ev?.payload?.type;
+        lastEvent = sub ? `${top}:${sub}` : top;
 
-      if (top === "event_msg") {
-        if (sub === "task_started" || sub === "turn_started" || sub === "user_message") {
-          state = "running";
-          lastError = null;
-        } else if (
-          sub === "agent_reasoning" ||
-          sub === "item_started" ||
-          sub === "exec_command_begin" ||
-          sub === "token_count"
-        ) {
-          // Only mark unknown->running when task_started scrolled past tail buffer;
-          // never flip an already-settled turn back to running on late teardown events.
+        if (top === "event_msg") {
+          if (sub === "task_started" || sub === "turn_started" || sub === "user_message") {
+            state = "running";
+            lastError = null;
+            lastStateIdx = idx;
+          } else if (
+            sub === "agent_reasoning" ||
+            sub === "item_started" ||
+            sub === "exec_command_begin" ||
+            sub === "token_count"
+          ) {
+            // Only mark unknown->running when task_started scrolled past tail buffer;
+            // never flip an already-settled turn back to running on late teardown events.
+            if (!terminalStates.has(state)) {
+              state = "running";
+              lastStateIdx = idx;
+            }
+          } else if (sub === "task_complete" || sub === "turn_complete") {
+            if (state !== "quota_exhausted" && state !== "error") {
+              state = "completed";
+            }
+            lastStateIdx = idx;
+          } else if (sub === "turn_aborted" || sub === "interrupted") {
+            if (state !== "quota_exhausted") {
+              state = "interrupted";
+            }
+            lastStateIdx = idx;
+          } else if (sub === "error" || sub === "stream_error") {
+            const willRetry = ev.payload?.willRetry === true || ev.payload?.will_retry === true;
+            if (willRetry) {
+              state = "running";
+              lastStateIdx = idx;
+            } else {
+              const msg = JSON.stringify(ev.payload || {});
+              if (/usageLimitExceeded|usage limit|spend cap|out of credits/i.test(msg)) {
+                state = "quota_exhausted";
+                lastError = formatRolloutError(ev.payload?.message || "usageLimitExceeded");
+                lastStateIdx = idx;
+              } else if (sub === "error") {
+                state = "error";
+                lastError = formatRolloutError(ev.payload?.message || "error");
+                lastStateIdx = idx;
+              }
+            }
+          }
+        } else if (top === "response_item") {
           if (!terminalStates.has(state)) {
             state = "running";
-          }
-        } else if (sub === "task_complete" || sub === "turn_complete") {
-          if (state !== "quota_exhausted" && state !== "error") {
-            state = "completed";
-          }
-        } else if (sub === "turn_aborted" || sub === "interrupted") {
-          if (state !== "quota_exhausted") {
-            state = "interrupted";
-          }
-        } else if (sub === "error" || sub === "stream_error") {
-          const msg = JSON.stringify(ev.payload || {});
-          if (/usageLimitExceeded|usage limit|spend cap|out of credits/i.test(msg)) {
-            state = "quota_exhausted";
-            lastError = redactSensitiveText(String(ev.payload?.message || "usageLimitExceeded")).slice(0, 300);
-          } else if (sub === "error") {
-            state = "error";
-            lastError = redactSensitiveText(String(ev.payload?.message || "error")).slice(0, 300);
+            lastStateIdx = idx;
           }
         }
-      } else if (top === "response_item") {
-        if (!terminalStates.has(state)) {
-          state = "running";
-        }
+      } catch {
+        parseFailures++;
+        lastParseFailIdx = idx;
       }
-    } catch {}
-  }
+    }
+    return { state, lastEvent, lastError, parseFailures, lastStateIdx, lastParseFailIdx };
+  };
 
-  if (state === "unknown") state = "idle";
+  let tail = readTailWindow(fileInfo.full, fileInfo.size, 98_304);
+  let parsed = parseCodexLines(tail.lines);
+  if (parsed.state === "unknown" && tail.truncated) {
+    tail = readTailWindow(fileInfo.full, fileInfo.size, 524_288);
+    parsed = parseCodexLines(tail.lines);
+  }
+  let { state, lastEvent, lastError } = parsed;
+  if (parsed.lastParseFailIdx > parsed.lastStateIdx) {
+    state = "running";
+    lastEvent = "malformed_jsonl_tail";
+  } else if (state === "unknown") {
+    if (tail.truncated || parsed.parseFailures > 0) {
+      // Fail closed when an active rollout tail is truncated by a huge record or has malformed JSONL.
+      state = "running";
+      lastEvent = lastEvent || (tail.truncated ? "truncated_tail_unverified" : "malformed_jsonl_tail");
+    } else {
+      state = "idle";
+    }
+  }
 
   return {
     source: "codex_rollout",
@@ -2271,26 +3128,56 @@ function inspectCodexRolloutState(fileInfo) {
 function inspectMcpTurnLogState(fileInfo) {
   const threadId = path.basename(path.dirname(fileInfo.full));
   const turnId = path.basename(fileInfo.name, ".jsonl");
-  const lines = readTailLines(fileInfo.full, fileInfo.size);
-  let state = "running";
-  let lastEvent = null;
+  const parseMcpLines = (lines) => {
+    let state = "running";
+    let lastEvent = null;
+    let lastStateIdx = -1;
+    let lastParseFailIdx = -1;
 
-  for (const line of lines) {
-    try {
-      const row = JSON.parse(line);
-      const method = row?.data?.method || row?.data?.type;
-      if (method) lastEvent = method;
-      if (method === "turn/started" || method === "item/started") {
-        state = "running";
-      } else if (method === "turn/completed" || method === "mcp.turn_settled") {
-        state = "completed";
-      } else if (method === "mcp.quota_wait_entered") {
-        state = "quota_exhausted";
-      } else if (method === "error") {
-        const code = row?.data?.params?.error?.codexErrorInfo;
-        state = code === "usageLimitExceeded" ? "quota_exhausted" : "error";
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
+      try {
+        const row = JSON.parse(line);
+        const method = row?.data?.method || row?.data?.type || row?.method || row?.type;
+        if (method) lastEvent = method;
+        if (method === "turn/started" || method === "item/started") {
+          state = "running";
+          lastStateIdx = idx;
+        } else if (method === "turn/completed" || method === "mcp.turn_settled") {
+          state = "completed";
+          lastStateIdx = idx;
+        } else if (method === "mcp.quota_wait_entered") {
+          state = "quota_exhausted";
+          lastStateIdx = idx;
+        } else if (method === "error") {
+          const params = row?.data?.params ?? row?.params;
+          const retrySources = [row, row?.data, row?.params, row?.data?.params];
+          const willRetry = retrySources.some((src) => src?.willRetry === true || src?.will_retry === true);
+          if (willRetry) {
+            state = "running";
+          } else {
+            const code = params?.error?.codexErrorInfo;
+            state = code === "usageLimitExceeded" ? "quota_exhausted" : "error";
+          }
+          lastStateIdx = idx;
+        }
+      } catch {
+        lastParseFailIdx = idx;
       }
-    } catch {}
+    }
+    return { state, lastEvent, lastStateIdx, lastParseFailIdx };
+  };
+
+  let tail = readTailWindow(fileInfo.full, fileInfo.size, 98_304);
+  let parsed = parseMcpLines(tail.lines);
+  if (parsed.lastStateIdx === -1 && tail.truncated) {
+    tail = readTailWindow(fileInfo.full, fileInfo.size, 524_288);
+    parsed = parseMcpLines(tail.lines);
+  }
+  let { state, lastEvent } = parsed;
+  if (parsed.lastParseFailIdx > parsed.lastStateIdx) {
+    state = "running";
+    lastEvent = "malformed_jsonl_tail";
   }
 
   return {
@@ -2526,23 +3413,50 @@ async function checkActiveSessions(opts) {
     for (const f of files) {
       const sessionId = path.basename(f.name, ".jsonl");
       if (opts.excludeThreads.has(sessionId)) continue;
-      let lines;
+      let tail;
       try {
-        lines = readTailLines(f.full, f.size, 32_768);
+        tail = readTailWindow(f.full, f.size, 32_768);
       } catch (err) {
         probeErrors.push(`Failed to read Claude session '${f.name}': ${redactSensitiveText(err?.message || String(err))}`);
         continue;
       }
-      let inFlight = false;
-      for (const line of lines) {
-        try {
-          const ev = JSON.parse(line);
-          if (ev?.type === "user") inFlight = true;
-          else if (ev?.type === "assistant" && ev?.message?.stop_reason && ev.message.stop_reason !== "tool_use") {
-            inFlight = false;
+      const parseClaudeLines = (lines) => {
+        let state = "unknown";
+        let parseFailures = 0;
+        let lastStateIdx = -1;
+        let lastParseFailIdx = -1;
+        for (let idx = 0; idx < lines.length; idx++) {
+          const line = lines[idx];
+          try {
+            const ev = JSON.parse(line);
+            if (ev?.type === "user") {
+              state = "running";
+              lastStateIdx = idx;
+            } else if (ev?.type === "assistant" && ev?.message?.stop_reason && ev.message.stop_reason !== "tool_use") {
+              state = "idle";
+              lastStateIdx = idx;
+            }
+          } catch {
+            parseFailures++;
+            lastParseFailIdx = idx;
           }
-        } catch {}
+        }
+        return { state, parseFailures, lastStateIdx, lastParseFailIdx };
+      };
+      let parsed = parseClaudeLines(tail.lines);
+      if (parsed.state === "unknown" && tail.truncated) {
+        try {
+          tail = readTailWindow(f.full, f.size, 262_144);
+          parsed = parseClaudeLines(tail.lines);
+        } catch (err) {
+          probeErrors.push(`Failed to read Claude session '${f.name}': ${redactSensitiveText(err?.message || String(err))}`);
+          continue;
+        }
       }
+      const inFlight =
+        parsed.state === "running" ||
+        parsed.lastParseFailIdx > parsed.lastStateIdx ||
+        (parsed.state === "unknown" && (tail.truncated || parsed.parseFailures > 0));
       if (inFlight) {
         runningSessions.push({
           source: "claude_session_log",
@@ -2656,24 +3570,31 @@ async function peekCurrentAccountRiskForGate1(server, opts) {
   const targetId = current.id;
   const quotaResp = await callCockpitAutomation(
     server,
-    { operation: "quota", platform: opts.platform, accountId: targetId, refresh: false },
+    buildPlatformCommand("quota", opts.platform, { accountId: targetId, refresh: false }),
     Math.min(opts.timeoutMs, 15_000),
   );
   const evalQuota = evaluatePlatformQuota(opts.platform, quotaResp, Math.floor(Date.now() / 1000));
-  if (
-    evalQuota.quotaStatus === "failed" ||
-    evalQuota.quotaStatus === "unavailable" ||
-    evalQuota.quotaStatus === "unknown"
-  ) {
+  if (isUnverifiedQuotaStatus(evalQuota.quotaStatus)) {
     return { status: "unknown", reason: `current_quota_${evalQuota.quotaStatus}` };
   }
-
   const effectiveExhausted = evalQuota.includedQuotaExhausted || evalQuota.creditOnly || opts.currentExhausted;
   if (evalQuota.extraCredits?.autoFallbackRisk && effectiveExhausted) {
-    return { status: "armed", extraCredits: evalQuota.extraCredits };
+    return {
+      status: "armed",
+      extraCredits: {
+        ...evalQuota.extraCredits,
+        burnRiskActive: true,
+      },
+    };
   }
-  if (effectiveExhausted && opts.platform === "codex" && !evalQuota.extraCredits?.present) {
-    return { status: "unknown", reason: "cockpit_omits_client_credit_flags" };
+  if ((evalQuota.windows.length === 0 && !evalQuota.creditOnly) || evalQuota.windowParseError || (!evalQuota.usable && !effectiveExhausted)) {
+    return { status: "unknown", reason: "current_quota_unverified" };
+  }
+  if (effectiveExhausted && opts.platform === "codex" && !evalQuota.creditFlagsKnown) {
+    return {
+      status: "unknown",
+      reason: evalQuota.creditFlagsOmitted ? "cockpit_omits_client_credit_flags" : "credit_flags_unverified",
+    };
   }
   return { status: "clear" };
 }
@@ -2699,15 +3620,22 @@ async function emitDrainBlockedResponse(server, opts, drainCheck, prefixNote = "
       creditRiskError = redactSensitiveText(err?.message || String(err));
     }
   }
+  const identityUnverifiedRisk =
+    creditRiskStatus === "unknown" &&
+    (creditRiskError === "current_account_unidentified" || creditRiskError === "external_identity_changed");
   const baseRemediation = drainCheck.probeErrors?.length
     ? "Active-session drain probe failed; resolve probeErrors before switching accounts."
     : unverifiedNoProbe
       ? "No built-in active-session probe is available for this platform. Verify no same-account sessions are running manually, pass --process-names to probe CLI processes, or re-run with --ignore-running only after confirming idle."
       : creditBurnWarning
         ? "Current account has exhausted included quota while auto-fallback Credits are armed. Interrupt or pause verified same-account Credit-consuming sessions via host/client controls, re-verify drain-check, then switch immediately."
-        : creditRiskStatus === "unknown"
-          ? "Sibling sessions are running and auto-fallback Credit risk could not be confirmed from Cockpit alone. Verify live client credits via your client/bridge read-only check: if auto-fallback Credits are armed on an exhausted account, stop/interrupt those same-account sessions; otherwise wait for running sessions to finish."
-          : "Do not switch accounts yet. Wait for running same-account conversations in runningSessions[] to finish and produce results, then re-run.";
+        : creditRiskStatus === "unknown" && creditRiskError === "cockpit_omits_client_credit_flags"
+          ? "Sibling sessions are running and Cockpit omits client Credit fallback flags. Reuse or run your client/bridge read-only check: stop Credit-burning sessions if armed; once client confirms no auto-fallback Credits are armed, wait non-blockingly for runningSessions[] to finish rather than halting immediately; if client credit status cannot be confirmed either, pause and report."
+          : identityUnverifiedRisk
+            ? "Sibling sessions are running and active account identity is unverified. Verify live client account, workspace, and session ownership read-only before deciding to wait or stop Credit-burning sessions; otherwise pause and report."
+            : creditRiskStatus === "unknown"
+              ? "Sibling sessions are running and auto-fallback Credit risk could not be confirmed from Cockpit alone. Verify live client credits via your client/bridge read-only check: stop Credit-burning sessions if armed; once verified safe, wait non-blockingly for runningSessions[] to finish, otherwise pause and report."
+              : "Do not switch accounts yet. Wait non-blockingly (completion watch or bounded delayed recheck, not tight polling) for running same-account conversations in runningSessions[] to finish and produce results, then re-run; escalate only if a session stalls or awaits blocking approval.";
   writeBoundedJson(
     {
       ok: false,
@@ -2734,19 +3662,14 @@ function isValidSwitchReceipt(receipt, platform, targetId) {
   if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
   if (Object.keys(receipt).length === 0) return false;
   if (receipt.ok === false || receipt.applied === false || receipt.switched === false || receipt.error) return false;
-  const declaredIds = [
-    receipt.accountId,
-    receipt.account_id,
-    receipt.targetAccountId,
-    receipt.target_account_id,
-    receipt.switchedAccountId,
-    receipt.switched_account_id,
-  ]
-    .filter((v) => v !== undefined && v !== null)
-    .map((v) => String(v).trim())
-    .filter(Boolean);
-  if (targetId && declaredIds.some((id) => id.toLowerCase() !== String(targetId).trim().toLowerCase())) {
-    return false;
+  const normalizedTargetId = normalizeAccountId(targetId);
+  for (const key of [
+    "accountId", "account_id", "targetAccountId", "target_account_id",
+    "switchedAccountId", "switched_account_id",
+  ]) {
+    if (!Object.hasOwn(receipt, key)) continue;
+    const id = normalizeAccountId(receipt[key]);
+    if (!id || (normalizedTargetId && id !== normalizedTargetId)) return false;
   }
   if (
     typeof receipt.platform === "string" &&
@@ -2760,10 +3683,16 @@ function isValidSwitchReceipt(receipt, platform, targetId) {
   const eff = typeof receipt.effect === "string" ? receipt.effect.trim().toLowerCase() : "";
   if (["failed", "error", "noop", "pending", "unknown", "skipped", "rejected", "queued"].includes(eff)) return false;
   if (platform === "codex") {
-    return eff === "client_credentials_applied" || receipt.applied === true || receipt.switched === true;
+    return (
+      eff === "client_credentials_applied" ||
+      eff === "client_started" ||
+      eff === "cli_launch_dispatched" ||
+      receipt.applied === true ||
+      receipt.switched === true
+    );
   }
   const positiveEffect =
-    /^(?:client_credentials_applied|credentials_applied|credentials_updated|applied|switched|completed|success|ok|restarted(?:_[a-z_]+)?|injected(?:_[a-z_]+)?|launched(?:_[a-z_]+)?)$/.test(
+    /^(?:client_credentials_applied|client_started|cli_launch_dispatched|account_profile_prepared|credentials_applied|credentials_updated|applied|switched|completed|success|ok|restarted(?:_[a-z_]+)?|injected(?:_[a-z_]+)?|launched(?:_[a-z_]+)?)$/.test(
       eff,
     );
   const positiveStatus = st === "ok" || st === "completed" || st === "applied" || st === "switched" || st === "success";
@@ -2773,7 +3702,7 @@ function isValidSwitchReceipt(receipt, platform, targetId) {
 async function readAccountSnapshot(server, opts) {
   const rawList = await callCockpitAutomation(
     server,
-    { operation: "list", platform: opts.platform },
+    buildPlatformCommand("list", opts.platform),
     opts.timeoutMs,
   );
   const accounts = (Array.isArray(rawList) ? rawList : rawList?.accounts ?? []).map((acct) => {
@@ -2784,7 +3713,7 @@ async function readAccountSnapshot(server, opts) {
   const activity = readPlatformSwitchActivity(server.cockpitDir, opts.platform, accounts);
   const cockpitCurrent = activity.current;
   const localCodex = activity.local;
-  const codexSummaries = opts.platform === "codex" ? readCodexSqliteSummaries(server.cockpitDir) : new Map();
+  const { codexSummaries } = activity;
   const rows = accounts.map((acct) => {
     const sqlMeta = codexSummaries.get(acct.id) || null;
     const plan = normalizePlan(acct.plan) || normalizePlan(acct.planType) || normalizePlan(sqlMeta?.planType);
@@ -2803,7 +3732,7 @@ async function readAccountSnapshot(server, opts) {
       email,
       label,
       plan,
-      providerUserId: sqlMeta?.providerUserId ?? null,
+      providerUserId: sqlMeta?.providerUserId ?? normalizeAccountId(acct.providerUserId ?? acct.provider_user_id),
       ...(workspaceAccountId ? { workspaceAccountId } : {}),
       current: isCockpitCurrent,
     };
@@ -2850,7 +3779,7 @@ async function queryQuota(server, opts, accountId, refresh, nowSec, deferConnect
   try {
     const response = await callCockpitAutomation(
       server,
-      { operation: "quota", platform: opts.platform, accountId, refresh },
+      buildPlatformCommand("quota", opts.platform, { accountId, refresh }),
       opts.timeoutMs,
       deferConnectError,
     );
@@ -2939,7 +3868,7 @@ function resolveSourcePlan(fromPlan, email, ws, local) {
 }
 
 function resolveSourceRow(opts, rows, local) {
-  const id = identityKey(opts.fromAccountId);
+  const id = normalizeAccountId(opts.fromAccountId);
   const email = identityKey(opts.fromEmail);
   const ws = identityKey(opts.fromWorkspaceId);
   const plan = resolveSourcePlan(opts.fromPlan, email, ws, local);
@@ -2948,7 +3877,7 @@ function resolveSourceRow(opts, rows, local) {
     return { row: null, wsSourceAmbiguous: wsCheck.rawExactCount > 1, conflict: wsCheck.rawExactCount === 1 };
   }
   let matches = id
-    ? rows.filter((r) => identityKey(r.id) === id)
+    ? rows.filter((r) => normalizeAccountId(r.id) === id)
     : wsCheck.matches;
 
   // A plan can refine an email fallback, never break an ID or workspace tie.
@@ -3070,6 +3999,7 @@ function detectExternalSwitch(opts, snap) {
   const fromRow = source.row;
   const fromEmail = identityKey(opts.fromEmail);
   const fromWorkspace = identityKey(opts.fromWorkspaceId);
+  const fromAccountId = normalizeAccountId(opts.fromAccountId);
   const fromAccount = identityKey(opts.fromAccountId);
   const fromPlan = normalizePlan(opts.fromPlan);
   const activeEmail = identityKey(local?.email) || identityKey(cur?.email);
@@ -3077,15 +4007,15 @@ function detectExternalSwitch(opts, snap) {
   const activePlan = normalizePlan(local?.planType) || normalizePlan(cur?.plan);
   const emailChanged = Boolean(fromEmail && activeEmail && activeEmail !== fromEmail);
   const workspaceStillMatchesFrom = Boolean(fromWorkspace && identityKey(local?.workspaceAccountId) === fromWorkspace);
-  const cockpitMovedToDistinctRow = Boolean(cur && fromRow && cur.id !== fromRow.id);
+  const cockpitMovedToDistinctRow = Boolean(cur && fromRow && normalizeAccountId(cur.id) !== normalizeAccountId(fromRow.id));
   const isCockpitId = Boolean(fromRow) || PLATFORMS.some((p) => fromAccount.startsWith(`${p.replace(/-/g, "_")}_`));
   const cockpitIdDiffersFromExpected = Boolean(cockpitMovedToDistinctRow ||
-    (cur && fromAccount && isCockpitId && identityKey(cur.id) !== fromAccount));
+    (cur && fromAccountId && isCockpitId && normalizeAccountId(cur.id) !== fromAccountId));
   // Older callers may have passed a provider user or workspace ID.
   const matchesLocalId = fromAccount && [local?.workspaceAccountId, local?.userId, cur?.providerUserId]
     .some((id) => identityKey(id) === fromAccount);
   const legacyIdChanged = Boolean(fromAccount && !isCockpitId && (cur || local) &&
-    !matchesLocalId && identityKey(cur?.id) !== fromAccount);
+    !matchesLocalId && normalizeAccountId(cur?.id) !== fromAccountId);
   const workspaceChanged = Boolean((fromWorkspace && activeWorkspace && activeWorkspace !== fromWorkspace) ||
     (legacyIdChanged && local?.workspaceAccountId));
   const reverseWorkspaceConflict = Boolean(cockpitIdDiffersFromExpected && (workspaceStillMatchesFrom ||
@@ -3115,7 +4045,7 @@ function detectExternalSwitch(opts, snap) {
   const sharedWorkspace = fromWorkspace && [local?.workspaceAccountId, cur?.workspaceAccountId]
     .some((ws) => identityKey(ws) === fromWorkspace);
   const conflictingEmail = emailChanged && (sharedWorkspace || matchesLocalId ||
-    (fromAccount && identityKey(cur?.id) === fromAccount));
+    (fromAccountId && normalizeAccountId(cur?.id) === fromAccountId));
 
   // Only an independently identified, marked current row can make the old
   // email tie irrelevant. A row inferred from auth alone has current:false.
@@ -3134,8 +4064,20 @@ function detectExternalSwitch(opts, snap) {
   const missingWorkspace = fromWorkspace && opts.platform === "codex" && cockpitMovedToDistinctRow &&
     !local?.workspaceAccountId && !cur.workspaceAccountId;
   const indexReadError = Boolean(snap.activity?.current?.readError);
-  const sourceConflict = Boolean(source.conflict || source.wsSourceAmbiguous || localWsCheck.exactConflict ||
-    indexReadError || missingCurrentRow || planUnverified || missingWorkspace ||
+  const authReadError = Boolean(snap.activity?.auth?.readError || snap.activity?.auth?.identityUnverified);
+  const unmatchedExplicitSource = Boolean(
+    rows.length &&
+      !fromRow &&
+      !matchesLocalId &&
+      !source.emailSourceAmbiguous &&
+      !distinctActiveEmail &&
+      ((fromAccountId && !cur) ||
+        (fromEmail && (!cur || !activeEmail)) ||
+        (fromWorkspace && (!cur || !activeWorkspace))),
+  );
+  const sourceConflict = Boolean(rowIds.size !== rows.length || source.conflict || source.wsSourceAmbiguous ||
+    localWsCheck.exactConflict || indexReadError || authReadError || missingCurrentRow ||
+    planUnverified || missingWorkspace || unmatchedExplicitSource ||
     (opts.currentExhausted && rows.length && !cur && !fromRow && !source.emailSourceAmbiguous));
 
   return {
@@ -3145,6 +4087,7 @@ function detectExternalSwitch(opts, snap) {
     sourceConflict,
     sourceUnverified: Boolean(sourceConflict || source.emailSourceAmbiguous),
     indexReadError,
+    authReadError,
     missingCurrentRow,
     multipleCurrent,
     emailChanged,
@@ -3166,7 +4109,7 @@ function detectExternalSwitch(opts, snap) {
 }
 
 function resolveActiveRow(snap, ext) {
-  if (ext.multipleCurrent || ext.indexReadError || ext.missingCurrentRow || ext.reverseWorkspaceConflict) return null;
+  if (ext.multipleCurrent || ext.indexReadError || ext.authReadError || ext.missingCurrentRow || ext.reverseWorkspaceConflict) return null;
   if (ext.emailChanged) return ext.distinctActiveEmail ? snap.currentAccount : null;
   if (ext.positiveWorkspaceMatchRow) return ext.positiveWorkspaceMatchRow;
   if (ext.clientDiffersFromCockpit) {
@@ -3205,7 +4148,7 @@ function sameRowIdentity(a, b) {
     String(a.providerUserId ?? "") === String(b.providerUserId ?? "");
 }
 
-async function observeSwitch(server, opts, start, snap, desktopInstances, contended = false, expectedTarget = null) {
+async function observeSwitch(server, opts, start, snap, desktopInstances, contended = false, expectedTarget = null, stateOut = null) {
   let latest = await readAccountSnapshot(server, opts);
   const postSnapSignals = switchActivitySignals(latest.activity, snap.activity, opts);
   const signals = switchActivitySignals(start, null, opts);
@@ -3243,13 +4186,24 @@ async function observeSwitch(server, opts, start, snap, desktopInstances, conten
   const emailAmbiguous = (original.emailSourceAmbiguous || ext.emailSourceAmbiguous) && !ext.distinctActiveEmail;
   const sourceChanged = original.fromRowId !== ext.fromRowId &&
     (!ext.distinctActiveEmail || original.fromRowId === active?.id);
-  const ambiguous = lostIdentity || signals.has("identity_unverified") ||
+  const authReadError = Boolean(
+    start?.auth?.readError ||
+      snap.activity?.auth?.readError ||
+      latest.activity?.auth?.readError ||
+      start?.auth?.identityUnverified ||
+      snap.activity?.auth?.identityUnverified ||
+      latest.activity?.auth?.identityUnverified,
+  );
+  const ambiguous = lostIdentity || authReadError || signals.has("identity_unverified") ||
     activeIdentityLost || rowIdentityChanged || targetIdentityChanged || sourceRowMutated ||
     original.sourceConflict || ext.sourceConflict || emailAmbiguous || sourceChanged ||
     original.multipleCurrent || ext.multipleCurrent ||
     (!active && (ext.sameIdentityAllCount > 1 || Boolean(latest.currentAccount)));
   if (ambiguous) signals.add("identity_unverified");
-  if (!signals.size) return null;
+  if (!signals.size) {
+    if (stateOut && typeof stateOut === "object") stateOut.latest = latest;
+    return null;
+  }
 
   // Keep the live evidence separate from --current-exhausted, which describes the old observation.
   // Always re-query live quota when post-snapshot change or lock contention occurred so pre-change readings are never reused.
@@ -3410,6 +4364,28 @@ const PLATFORM_DESKTOP_SPECS = {
     defaultDataDirSlugs: ["Antigravity IDE", "Antigravity"],
     storePackagePrefixes: [],
   },
+  gemini_desktop: {
+    automationSwitchBehavior: "stops_without_relaunch",
+    configPathKeys: [],
+    registryName: null,
+    winExeNames: [],
+    macAppNames: ["Gemini.app"],
+    macBundleId: "com.google.GeminiMacOS",
+    macExecutable: "Gemini",
+    linuxExeNames: [],
+    defaultDataDirSlugs: ["com.google.GeminiMacOS"],
+    storePackagePrefixes: [],
+  },
+  t3code: {
+    automationSwitchBehavior: "restarts_default_by_cockpit",
+    configPathKeys: ["t3code_app_path"],
+    registryName: "t3code_instances.json",
+    winExeNames: ["t3 code.exe", "t3 code (beta).exe", "t3 code (nightly).exe", "t3 code (alpha).exe", "t3code.exe"],
+    macAppNames: ["T3 Code (Beta).app", "T3 Code.app", "T3 Code (Nightly).app", "T3 Code (Alpha).app"],
+    linuxExeNames: ["t3code"],
+    defaultDataDirSlugs: ["t3code-v2"],
+    storePackagePrefixes: [],
+  },
   claude_manager: {
     automationSwitchBehavior: "mode_dependent",
     configPathKeys: ["claude_app_path"],
@@ -3518,6 +4494,7 @@ const PLATFORM_DESKTOP_SPECS = {
     winExeNames: [],
     macAppNames: [],
     linuxExeNames: [],
+    cliExeNames: ["codebuddy", "codebuddy.exe", "codebuddy-cli", "codebuddy-cli.exe", "codebuddy_cn", "codebuddy_cn.exe"],
     defaultDataDirSlugs: [],
     storePackagePrefixes: [],
   },
@@ -3608,9 +4585,22 @@ const PLATFORM_DESKTOP_SPECS = {
     winExeNames: [],
     macAppNames: [],
     linuxExeNames: [],
+    cliExeNames: ["grok", "grok.exe"],
     defaultDataDirSlugs: [],
     storePackagePrefixes: [],
   },
+};
+
+const GENERIC_CLI_ONLY_SPEC = {
+  automationSwitchBehavior: "cli_only",
+  configPathKeys: [],
+  registryName: null,
+  winExeNames: [],
+  macAppNames: [],
+  linuxExeNames: [],
+  cliExeNames: [],
+  defaultDataDirSlugs: [],
+  storePackagePrefixes: [],
 };
 
 function sleepMs(ms) {
@@ -3779,11 +4769,21 @@ function extractPosixExecutableFromCmd(cmdLine, pid = 0) {
   }
   const trimmed = String(cmdLine || "").trim();
   if (!trimmed) return "";
-  const macBundleMatch = trimmed.match(/^["']?(.*?\.app\/Contents\/MacOS\/.+?)(?=["']?(?:\s+-|\s*$))/i);
-  if (macBundleMatch && macBundleMatch[1]) {
-    return macBundleMatch[1].replace(/^["']|["']$/g, "");
-  }
   const firstToken = splitCommandLineTokens(trimmed)[0] || "";
+  // ps can print an unquoted executable with spaces. Never join a preceding
+  // executable (e.g. lldb) with an absolute path passed as its argument.
+  if (trimmed.startsWith("/") && !/\s/.test(firstToken)) {
+    const app = trimmed.match(/^(\/(?:(?!\s+["'\/-]).)+?\.app\/Contents\/MacOS\/[^/]+?)(?=\s+-|\s*$)/i);
+    if (app && app[1] !== firstToken) {
+      const candidate = app[1];
+      if (process.platform !== "darwin" || !pid) return candidate;
+      try {
+        if (!fs.statSync(firstToken, { throwIfNoEntry: false })?.isFile() && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {}
+    }
+  }
   if (firstToken && !path.isAbsolute(firstToken)) {
     return resolveExecutableInPath(firstToken) || firstToken;
   }
@@ -3791,7 +4791,7 @@ function extractPosixExecutableFromCmd(cmdLine, pid = 0) {
 }
 
 function readCockpitLaunchConfig(cockpitDir, platform, opts) {
-  const spec = PLATFORM_DESKTOP_SPECS[platform] || PLATFORM_DESKTOP_SPECS.grok;
+  const spec = PLATFORM_DESKTOP_SPECS[platform] || GENERIC_CLI_ONLY_SPEC;
   let configuredAppPath = opts.desktopExe || null;
   let specifiedAppEnabled = false;
   let specifiedAppPath = null;
@@ -3882,11 +4882,21 @@ function runWindowsPowerShellJson(psBody, timeoutMs = 12_000, { errorAction = "S
     `$ErrorActionPreference = '${errorAction}'\n` +
     `${psBody}`;
   const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
-  const out = execFileSync(
-    resolveWindowsPowerShellExe(),
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-    { encoding: "utf8", timeout: timeoutMs, windowsHide: true, env },
-  );
+  let out;
+  try {
+    out = execFileSync(
+      resolveWindowsPowerShellExe(),
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      { encoding: "utf8", stdio: "pipe", timeout: timeoutMs, windowsHide: true, env },
+    );
+  } catch (err) {
+    // The native error can include the entire encoded command and unfiltered CLIXML.
+    const status = err?.code || err?.status || "unknown";
+    const detail = GLOBAL_PUBLIC_SAFE ? "" : String(err?.stderr || "").trim();
+    throw new Error(
+      `PowerShell helper failed (${status}).${detail ? " " + redactHomePathsInText(redactSensitiveText(detail)) : ""}`,
+    );
+  }
   for (const rawLine of out.split(/\r?\n/)) {
     const line = rawLine.trim().replace(/^\uFEFF/, "");
     if (line.startsWith(sentinel)) {
@@ -3922,18 +4932,38 @@ function hasAncestorInSet(pid, targetSet, ppidMap) {
   return false;
 }
 
+function collectWindowsProbeExeNames(platform, launchCfg, opts) {
+  const spec = launchCfg?.spec || {};
+  const exeNames = new Set();
+  const addExe = (raw) => {
+    if (typeof raw !== "string") return;
+    const base = path.win32.basename(raw.trim()).toLowerCase();
+    if (!base) return;
+    exeNames.add(base);
+    if (!/\.(?:exe|cmd|bat|com)$/i.test(base)) exeNames.add(`${base}.exe`);
+  };
+  for (const n of spec.winExeNames || []) addExe(n);
+  for (const n of spec.cliExeNames || []) addExe(n);
+  if (!PLATFORM_DESKTOP_SPECS[platform] && typeof platform === "string" && platform.trim()) {
+    addExe(platform);
+  }
+  if (platform === "codex") {
+    addExe("codex.exe");
+    addExe("chatgpt.exe");
+  } else if (platform === "claude_manager") {
+    addExe("claude.exe");
+  }
+  for (const custom of [opts?.desktopExe, launchCfg?.configuredAppPath, launchCfg?.specifiedAppPath]) {
+    if (custom) addExe(custom);
+  }
+  return [...exeNames].filter(Boolean);
+}
+
 function probeOsDesktopProcesses(launchCfg, opts, { includeStorePackages = true } = {}) {
-  const { spec, configuredAppPath, specifiedAppPath } = launchCfg;
+  const { spec, configuredAppPath } = launchCfg;
 
   if (process.platform === "win32") {
-    const exeNames = new Set((spec.winExeNames || []).map((n) => n.toLowerCase()));
-    for (const custom of [opts.desktopExe, configuredAppPath, specifiedAppPath]) {
-      if (custom) {
-        const base = path.win32.basename(custom).toLowerCase();
-        if (base) exeNames.add(base);
-      }
-    }
-    const exeNameList = [...exeNames].filter(Boolean);
+    const exeNameList = collectWindowsProbeExeNames(opts.platform, launchCfg, opts);
     const allSimpleWql = exeNameList.every((n) => /^[a-z0-9 _.-]+$/i.test(n));
     const nameClauses = allSimpleWql
       ? exeNameList.map((n) => `Name = '${n.replace(/'/g, "''")}'`)
@@ -3977,13 +5007,14 @@ $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $wan
 $storePkg = $null
 ${
   storePrefixes.length > 0
-    ? `$pkgNames = @(${storePrefixes.map((p) => `'${p.replace(/'/g, "''")}*'`).join(", ")})
+    ? `$pkgExact = @(${storePrefixes.map((p) => `'${p.toLowerCase().replace(/'/g, "''")}'`).join(", ")})
+$pkgNames = @(${storePrefixes.map((p) => `'${p.replace(/'/g, "''")}*'`).join(", ")})
 $guiNames = @(${storeGuiExes.map((g) => `'${g.replace(/'/g, "''")}'`).join(", ")})
 $rawPkgs = @()
 foreach ($pat in $pkgNames) {
   $rawPkgs += @(Get-AppxPackage -Name $pat)
 }
-$sortedPkgs = @($rawPkgs | Where-Object { $_.InstallLocation -and $_.PackageFamilyName } | Sort-Object Version -Descending)
+$sortedPkgs = @($rawPkgs | Where-Object { $_.InstallLocation -and $_.PackageFamilyName } | Sort-Object @{ Expression = { $pkgExact -contains ([string]$_.Name).ToLowerInvariant() }; Descending = $true }, @{ Expression = { $_.Version }; Descending = $true })
 foreach ($pkg in $sortedPkgs) {
   $manifest = Get-AppxPackageManifest -Package $pkg
   if (-not $manifest) { continue }
@@ -4044,9 +5075,17 @@ Write-Output ('COCKPIT_PROBE_JSON:' + ($out | ConvertTo-Json -Compress -Depth 6)
     }
   }
 
-  // macOS & Linux: use pid=,ppid=,args= so .app paths containing spaces are never truncated
+  // Prefer the actual macOS executable over argv, which can include other app paths.
   try {
-    const raw = execFileSync("ps", ["-eo", "pid=,ppid=,args="], { encoding: "utf8", timeout: 5_000 });
+    const executables = new Map();
+    if (process.platform === "darwin") {
+      const names = execFileSync("ps", ["-ww", "-eo", "pid=,comm="], { encoding: "utf8", stdio: "pipe", timeout: 5_000 });
+      for (const line of names.split(/\r?\n/)) {
+        const match = line.trim().match(/^(\d+)\s+(\/.+)$/);
+        if (match) executables.set(Number(match[1]), match[2]);
+      }
+    }
+    const raw = execFileSync("ps", ["-eo", "pid=,ppid=,args="], { encoding: "utf8", stdio: "pipe", timeout: 5_000 });
     const all = [];
     const ppidMap = new Map();
     for (const line of raw.split(/\r?\n/)) {
@@ -4056,7 +5095,7 @@ Write-Output ('COCKPIT_PROBE_JSON:' + ($out | ConvertTo-Json -Compress -Depth 6)
       const ppid = Number(m[2]);
       const cmd = m[3];
       ppidMap.set(pid, ppid);
-      const exe = extractPosixExecutableFromCmd(cmd, pid);
+      const exe = executables.get(pid) || extractPosixExecutableFromCmd(cmd, pid);
       all.push({
         pid,
         ppid,
@@ -4143,49 +5182,103 @@ function matchesConfiguredExecutablePath(procExeNorm, cmdFirstNorm, targetRaw) {
   const targetNorm = normalizeComparePath(targetRaw);
   if (!targetNorm) return false;
   if (procExeNorm === targetNorm || cmdFirstNorm === targetNorm) return true;
-  // macOS .app bundle matching: /Applications/Codex.app matches /Applications/Codex.app/Contents/MacOS/Codex
-  if (targetNorm.toLowerCase().endsWith(".app")) {
-    const bundlePrefix = `${targetNorm.toLowerCase()}/contents/macos/`;
-    if (procExeNorm.toLowerCase().startsWith(bundlePrefix) || cmdFirstNorm.toLowerCase().startsWith(bundlePrefix)) {
-      return true;
-    }
-  }
   const procBundle = resolveMacAppBundleRoot(procExeNorm);
   const targetBundle = resolveMacAppBundleRoot(targetNorm);
-  if (procBundle && targetBundle && procBundle.toLowerCase() === targetBundle.toLowerCase()) {
-    return true;
-  }
-  return false;
+  return Boolean(procBundle && targetBundle && procBundle.toLowerCase() === targetBundle.toLowerCase());
 }
 
-function isTargetPlatformHostAncestor(platform, proc, launchCfg, opts) {
+const MAC_BUNDLE_CACHE = new Map();
+
+function readMacAppBundleInfo(bundleRoot, bundleIdReader = null) {
+  if (typeof bundleIdReader === "function") {
+    const info = bundleIdReader(bundleRoot);
+    return typeof info === "string" ? { bundleId: info } : info;
+  }
+  if (MAC_BUNDLE_CACHE.has(bundleRoot)) return MAC_BUNDLE_CACHE.get(bundleRoot);
+  let info = null;
+  try {
+    const plistPath = path.join(bundleRoot, "Contents", "Info.plist");
+    const buf = fs.readFileSync(plistPath);
+    const isBinary = buf.subarray(0, 6).toString("ascii") === "bplist";
+    const xml = isBinary
+      ? execFileSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", plistPath], { encoding: "utf8", stdio: "pipe", timeout: 1500 })
+      : buf.toString("utf8");
+    const bundleId = xml.match(/<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i)?.[1];
+    const executable = xml.match(/<key>\s*CFBundleExecutable\s*<\/key>\s*<string>\s*([^<]+?)\s*<\/string>/i)?.[1];
+    if (bundleId) info = { bundleId: bundleId.trim(), executable: executable?.trim() };
+  } catch {}
+  MAC_BUNDLE_CACHE.set(bundleRoot, info);
+  return info;
+}
+
+function matchesMacAppProcess(proc, spec, exeNorm, hostPlatform, bundleIdReader = null) {
+  if (hostPlatform !== "darwin") return false;
+  const exe = (proc.exe || exeNorm).replace(/\\/g, "/");
+  const bundle = resolveMacAppBundleRoot(exe);
+  if (!bundle || !path.posix.isAbsolute(exe) || exe === bundle) return false;
+  const namedApp = (spec?.macAppNames || []).some((name) =>
+    name.toLowerCase() === path.posix.basename(bundle).toLowerCase());
+  if (!spec?.macBundleId) return namedApp;
+  const info = readMacAppBundleInfo(bundle, bundleIdReader);
+  const bundleId = proc.bundleId || info?.bundleId;
+  if (bundleId ? bundleId.toLowerCase() !== spec.macBundleId.toLowerCase() : !namedApp) return false;
+  const mainExecutable = info?.executable || spec.macExecutable;
+  return Boolean(mainExecutable && path.posix.basename(exe) === mainExecutable);
+}
+
+function isTargetPlatformHostAncestor(
+  platform,
+  proc,
+  launchCfg,
+  opts,
+  hostPlatform = process.platform,
+  bundleIdReader = null,
+) {
   const exeNorm = normalizeComparePath(proc.exe || "");
   const cmdFirst = normalizeComparePath(splitCommandLineTokens(proc.cmd || "")[0] || "");
-  const baseLower = path.basename(proc.exe || proc.name || "").toLowerCase();
-  if (opts.desktopExe && matchesConfiguredExecutablePath(exeNorm, cmdFirst, opts.desktopExe)) return true;
-  if (launchCfg.configuredAppPath && matchesConfiguredExecutablePath(exeNorm, cmdFirst, launchCfg.configuredAppPath)) {
-    return true;
-  }
+  const pathMod = hostPlatform === "win32" ? path.win32 : path.posix;
+  const baseCandidates = [
+    pathMod.basename(proc.exe || "").toLowerCase(),
+    pathMod.basename(proc.name || "").toLowerCase(),
+  ].filter(Boolean);
+  const matchesBase = (list) => baseCandidates.some((b) => list.includes(b));
   const spec = launchCfg.spec || {};
-  if ((spec.winExeNames || []).includes(baseLower)) return true;
-  if ((spec.linuxExeNames || []).includes(baseLower)) return true;
+  const configured = opts.desktopExe || launchCfg.configuredAppPath;
+  if (configured && matchesConfiguredExecutablePath(exeNorm, cmdFirst, configured)) {
+    if (hostPlatform !== "darwin" || !spec.macBundleId || !resolveMacAppBundleRoot(configured)) return true;
+    return matchesMacAppProcess(proc, spec, exeNorm, hostPlatform, bundleIdReader);
+  }
+  if (matchesBase(spec.winExeNames || [])) return true;
+  if (matchesBase(spec.linuxExeNames || [])) return true;
+  if (matchesBase(spec.cliExeNames || [])) return true;
   if (
-    (spec.macAppNames || []).some((appName) =>
-      exeNorm.toLowerCase().includes(`${appName.toLowerCase()}/contents/macos/`),
-    )
+    !PLATFORM_DESKTOP_SPECS[platform] &&
+    typeof platform === "string" &&
+    platform.trim() &&
+    matchesBase([platform.trim().toLowerCase(), `${platform.trim().toLowerCase()}.exe`])
   ) {
     return true;
   }
-  if (platform === "codex" && (baseLower === "codex" || baseLower === "codex.exe" || baseLower === "chatgpt.exe")) {
+  if (matchesMacAppProcess(proc, spec, exeNorm, hostPlatform, bundleIdReader)) {
     return true;
   }
-  if (platform === "claude_manager" && (baseLower === "claude" || baseLower === "claude.exe")) {
+  if (platform === "codex" && matchesBase(["codex", "codex.exe", "chatgpt.exe"])) {
+    return true;
+  }
+  if (platform === "claude_manager" && matchesBase(["claude", "claude.exe"])) {
     return true;
   }
   return false;
 }
 
-function isCliOrDaemonProcess(platform, proc, launchCfg, opts, hostPlatform = process.platform) {
+function isCliOrDaemonProcess(
+  platform,
+  proc,
+  launchCfg,
+  opts,
+  hostPlatform = process.platform,
+  bundleIdReader = null,
+) {
   const exeNorm = normalizeComparePath(proc.exe || "");
   const cmdLower = String(proc.cmd || "").toLowerCase();
   const baseLower = path.basename(proc.exe || proc.name || "").toLowerCase();
@@ -4193,7 +5286,11 @@ function isCliOrDaemonProcess(platform, proc, launchCfg, opts, hostPlatform = pr
   const tokens = splitCommandLineTokens(proc.cmd || "").slice(1).map((t) => t.toLowerCase());
 
   if (opts.desktopExe) {
-    return !matchesConfiguredExecutablePath(exeNorm, cmdFirst, opts.desktopExe);
+    if (!matchesConfiguredExecutablePath(exeNorm, cmdFirst, opts.desktopExe)) return true;
+    if (hostPlatform === "darwin" && launchCfg.spec.macBundleId && resolveMacAppBundleRoot(opts.desktopExe)) {
+      return !matchesMacAppProcess(proc, launchCfg.spec, exeNorm, hostPlatform, bundleIdReader);
+    }
+    return false;
   }
 
   if (platform === "codex") {
@@ -4260,9 +5357,7 @@ function isCliOrDaemonProcess(platform, proc, launchCfg, opts, hostPlatform = pr
     return !(launchCfg.spec.winExeNames || []).includes(baseLower);
   }
   if (hostPlatform === "darwin") {
-    return !(launchCfg.spec.macAppNames || []).some((appName) =>
-      exeNorm.toLowerCase().includes(`${appName.toLowerCase()}/contents/macos/`),
-    );
+    return !matchesMacAppProcess(proc, launchCfg.spec, exeNorm, hostPlatform, bundleIdReader);
   }
   return !(launchCfg.spec.linuxExeNames || []).includes(baseLower);
 }
@@ -4310,7 +5405,7 @@ function isDefaultDesktopUserDataDir(platform, userDataDir, launchCfg) {
 function snapshotPlatformDesktopInstances(
   cockpitDir,
   opts,
-  { includeStorePackages = true, probeOverride = null, hostPlatform = process.platform } = {},
+  { includeStorePackages = true, probeOverride = null, hostPlatform = process.platform, bundleIdReader = null } = {},
 ) {
   const launchCfg = readCockpitLaunchConfig(cockpitDir, opts.platform, opts);
   const { spec } = launchCfg;
@@ -4320,15 +5415,36 @@ function snapshotPlatformDesktopInstances(
       launchCfg.configuredAppPath,
   );
 
+  const probe =
+    typeof probeOverride === "function"
+      ? probeOverride(launchCfg, opts, { includeStorePackages: supported && includeStorePackages })
+      : probeOsDesktopProcesses(launchCfg, opts, { includeStorePackages: supported && includeStorePackages });
+  const protectedHostPidSet = new Set();
+  let callerHostProtected = Boolean(
+    !opts.desktopExe &&
+      (opts.platform === "antigravity" || opts.platform === "antigravity_ide") &&
+      process.env.ANTIGRAVITY_LS_ADDRESS,
+  );
+
   if (!supported) {
+    for (const proc of probe.processes || []) {
+      if (!proc?.pid || proc.pid === process.pid) continue;
+      if (
+        probe.ancestorPids?.has(proc.pid) &&
+        isTargetPlatformHostAncestor(opts.platform, proc, launchCfg, opts, hostPlatform, bundleIdReader)
+      ) {
+        callerHostProtected = true;
+        protectedHostPidSet.add(proc.pid);
+      }
+    }
     return {
       platform: opts.platform,
       supported: false,
       automationSwitchBehavior: spec.automationSwitchBehavior,
       wasRunningBeforeSwitch: false,
-      callerHostProtected: false,
-      protectedHostPids: [],
-      processProbeError: null,
+      callerHostProtected,
+      protectedHostPids: [...protectedHostPidSet],
+      processProbeError: probe.probeError || null,
       configuredAppPath: null,
       defaultLaunchMode: launchCfg.defaultLaunchMode,
       storePackage: null,
@@ -4338,17 +5454,6 @@ function snapshotPlatformDesktopInstances(
     };
   }
 
-  const probe =
-    typeof probeOverride === "function"
-      ? probeOverride(launchCfg, opts, { includeStorePackages })
-      : probeOsDesktopProcesses(launchCfg, opts, { includeStorePackages });
-  const protectedHostPidSet = new Set();
-  let callerHostProtected = Boolean(
-    !opts.desktopExe &&
-      (opts.platform === "antigravity" || opts.platform === "antigravity_ide") &&
-      process.env.ANTIGRAVITY_LS_ADDRESS,
-  );
-
   const specPathNorm = normalizeComparePath(launchCfg.specifiedAppPath);
   const rawSpecifiedAppCandidates = [];
   const rawGuiCandidates = [];
@@ -4357,7 +5462,10 @@ function snapshotPlatformDesktopInstances(
     if (!proc?.pid || proc.pid === process.pid) continue;
 
     // Identify target-platform caller ancestors (including CLI/app-server hosts) BEFORE GUI-only filtering
-    if (probe.ancestorPids?.has(proc.pid) && isTargetPlatformHostAncestor(opts.platform, proc, launchCfg, opts)) {
+    if (
+      probe.ancestorPids?.has(proc.pid) &&
+      isTargetPlatformHostAncestor(opts.platform, proc, launchCfg, opts, hostPlatform, bundleIdReader)
+    ) {
       callerHostProtected = true;
       protectedHostPidSet.add(proc.pid);
       continue;
@@ -4374,7 +5482,7 @@ function snapshotPlatformDesktopInstances(
       }
     }
 
-    if (isCliOrDaemonProcess(opts.platform, proc, launchCfg, opts, hostPlatform)) continue;
+    if (isCliOrDaemonProcess(opts.platform, proc, launchCfg, opts, hostPlatform, bundleIdReader)) continue;
 
     if (probe.ancestorPids?.has(proc.pid)) {
       callerHostProtected = true;
@@ -4569,10 +5677,10 @@ Write-Output ('COCKPIT_PROBE_JSON:' + (@{ pid = [int]$proc.Id } | ConvertTo-Json
 }
 
 function resolveMacAppBundleRoot(rawPath) {
-  if (!rawPath) return null;
-  const idx = rawPath.toLowerCase().indexOf(".app");
-  if (idx === -1) return null;
-  return rawPath.slice(0, idx + 4);
+  // Only a bundle itself or its direct MacOS executable identifies an app.
+  // The greedy prefix binds nested helpers to their own innermost bundle.
+  const normalized = String(rawPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return normalized.match(/^(.+\.app)(?:\/Contents\/MacOS\/[^/]+)?$/i)?.[1] ?? null;
 }
 
 function buildDesktopLaunchPlan(cockpitDir, opts, preSwitchSnap) {
@@ -4613,17 +5721,27 @@ function buildDesktopLaunchPlan(cockpitDir, opts, preSwitchSnap) {
     return { kind: "windows_store", pkg: preSwitchSnap.storePackage, extraArgs, env };
   }
 
-  // 3. macOS .app bundle route (open -n -a)
+  // 3. macOS .app bundle route (prefer bundle ID when specified so launch matches identity probing)
   if (process.platform === "darwin") {
+    const macBundleId = PLATFORM_DESKTOP_SPECS[opts.platform]?.macBundleId;
+    if (macBundleId) {
+      const verifiedBundle = candidatePaths
+        .map(resolveMacAppBundleRoot)
+        .find((b) => b && fs.existsSync(b) && readMacAppBundleInfo(b)?.bundleId?.toLowerCase() === macBundleId.toLowerCase());
+      if (verifiedBundle) {
+        return { kind: "macos_bundle", appBundle: verifiedBundle, extraArgs, env };
+      }
+      return { kind: "macos_bundle_id", bundleId: macBundleId, extraArgs, env };
+    }
     const bundleFromPath = candidatePaths.map(resolveMacAppBundleRoot).find((b) => b && fs.existsSync(b));
     const specBundles = (PLATFORM_DESKTOP_SPECS[opts.platform]?.macAppNames || [])
       .map((name) => `/Applications/${name}`)
       .find((b) => fs.existsSync(b));
     const appBundle = bundleFromPath || specBundles;
-    if (!appBundle) {
-      throw new Error(`APP_PATH_NOT_FOUND:${opts.platform}`);
+    if (appBundle) {
+      return { kind: "macos_bundle", appBundle, extraArgs, env };
     }
-    return { kind: "macos_bundle", appBundle, extraArgs, env };
+    throw new Error(`APP_PATH_NOT_FOUND:${opts.platform}`);
   }
 
   // 4. Direct unpackaged desktop executable (Windows / Linux, including PATH lookup)
@@ -4698,7 +5816,7 @@ try {
         target: shellTarget,
         executablePath: pkg.executable || null,
         launcherPid,
-        warning: `Invoke-CommandInDesktopPackage unavailable (${actRes?.error || "blocked"}); fell back to shell:AppsFolder.`,
+        warning: `Invoke-CommandInDesktopPackage unavailable (${redactHomePathsInText(redactSensitiveText(actRes?.error || "blocked"))}); fell back to shell:AppsFolder.`,
       };
     }
     throw new Error(`Windows Store package activation failed: ${actRes?.error || "unknown error"}`);
@@ -4716,6 +5834,18 @@ try {
     };
   }
 
+  if (plan.kind === "macos_bundle_id") {
+    const openArgs = ["-n", "-b", plan.bundleId];
+    if (plan.extraArgs.length > 0) openArgs.push("--args", ...plan.extraArgs);
+    const launcherPid = await spawnDetachedGuiProcess("open", openArgs, plan.env);
+    return {
+      strategy: "macos_open_bundle_id",
+      target: plan.bundleId,
+      executablePath: null,
+      launcherPid,
+    };
+  }
+
   const launcherPid = await spawnDetachedGuiProcess(plan.exePath, plan.extraArgs, plan.env);
   return {
     strategy: plan.strategy,
@@ -4725,7 +5855,7 @@ try {
   };
 }
 
-async function reconcileDesktopInstancesAfterSwitch(cockpitDir, opts, preSwitchSnap) {
+async function reconcileDesktopInstancesAfterSwitch(cockpitDir, opts, preSwitchSnap, switchReceipt = null) {
   const wasRunningBeforeSwitch = Boolean(preSwitchSnap?.wasRunningBeforeSwitch);
   const beforePids = (preSwitchSnap?.runningInstances || []).map((i) => i.pid);
   const beforePidSet = new Set(beforePids);
@@ -4766,11 +5896,16 @@ async function reconcileDesktopInstancesAfterSwitch(cockpitDir, opts, preSwitchS
   }
 
   const startedAt = Date.now();
+  const receiptWarnings = Array.isArray(switchReceipt?.warnings) ? switchReceipt.warnings : [];
+  const cockpitReportedLaunchFailure = receiptWarnings.includes("client_launch_failed");
+  const receiptEffect = typeof switchReceipt?.effect === "string" ? switchReceipt.effect.trim().toLowerCase() : "";
   const expectsCockpitNativeRestart =
     !opts.desktopExe &&
-    preSwitchSnap?.automationSwitchBehavior !== "stops_without_relaunch" &&
-    preSwitchSnap?.automationSwitchBehavior !== "injects_without_relaunch" &&
-    preSwitchSnap?.automationSwitchBehavior !== "cli_only";
+    !cockpitReportedLaunchFailure &&
+    (receiptEffect === "client_started" ||
+      (preSwitchSnap?.automationSwitchBehavior !== "stops_without_relaunch" &&
+        preSwitchSnap?.automationSwitchBehavior !== "injects_without_relaunch" &&
+        preSwitchSnap?.automationSwitchBehavior !== "cli_only"));
 
   // Check whether Cockpit's native switch handler already restarted (or is right now restarting) the client
   const nativeWaitBudgetMs = expectsCockpitNativeRestart ? 2_000 : 0;
@@ -4905,19 +6040,24 @@ async function reconcileDesktopInstancesAfterSwitch(cockpitDir, opts, preSwitchS
     }
   }
 
+  const redactedLaunchTarget = redactHomePath(dispatchInfo.target);
+  const redactedExecutablePath = redactHomePath(
+    confirmedInstances[0]?.executablePath || dispatchInfo.executablePath || null,
+  );
+
   if (confirmedInstances.length === 0) {
     return {
       attempted: true,
       restarted: false,
       action: "confirmation_timeout",
       strategy: dispatchInfo.strategy,
-      launchTarget: dispatchInfo.target,
+      launchTarget: redactedLaunchTarget,
       wasRunningBeforeSwitch,
       beforePids,
       afterPids: [],
       specifiedAppRestarted,
       elapsedMs: Date.now() - startedAt,
-      error: `Dispatched desktop client (${dispatchInfo.strategy}: ${dispatchInfo.target}), but no stable new main GUI process was confirmed within ${opts.restartTimeoutMs}ms.`,
+      error: `Dispatched desktop client (${dispatchInfo.strategy}: ${redactedLaunchTarget}), but no stable new main GUI process was confirmed within ${opts.restartTimeoutMs}ms.`,
     };
   }
 
@@ -4926,12 +6066,12 @@ async function reconcileDesktopInstancesAfterSwitch(cockpitDir, opts, preSwitchS
     restarted: true,
     action: "restarted_by_switcher",
     strategy: dispatchInfo.strategy,
-    launchTarget: dispatchInfo.target,
+    launchTarget: redactedLaunchTarget,
     ...(dispatchInfo.warning ? { warning: dispatchInfo.warning } : {}),
     wasRunningBeforeSwitch,
     beforePids,
     afterPids: confirmedInstances.map((i) => i.pid),
-    executablePath: confirmedInstances[0]?.executablePath || dispatchInfo.executablePath || null,
+    executablePath: redactedExecutablePath,
     specifiedAppRestarted,
     elapsedMs: Date.now() - startedAt,
   };
@@ -4948,10 +6088,374 @@ function buildPostSwitchSyncHint(platform, instanceRestart = null, { stale = fal
       "If still on the old account, reconnect and recheck. Resume only with a unique match and usable included quota.";
   }
   if (platform === "codex") {
-    return desktopNote + "Reload Codex credentials if needed. Reconnect a bridge only if still on the old account. " +
-      "Check identity and plan quota together with reconciliation enabled. Resume unfinished work only if healthy and still paused.";
+    return desktopNote + "Reload Codex credentials if needed (or reconnect a persistent session bridge only if it still holds the old account). " +
+      "Verify live identity and included plan quota, then resume unfinished work only if healthy and still paused.";
   }
   return desktopNote + buildCompactSyncHint({ platform }, false);
+}
+
+function strictStateHasReadGap(strictState) {
+  if (!strictState || typeof strictState !== "object") return true;
+  if (strictState.currentReadError) return true;
+  for (const db of [strictState.providerCurrent, strictState.platformSqlite, strictState.history]) {
+    if (!db || db.readError || (db.exists && db.schemaRecognized !== true)) return true;
+  }
+  if (strictState.indexJson?.readError || strictState.rootIndexJson?.readError) return true;
+  if (strictState.auth?.readError || strictState.auth?.identityUnverified) return true;
+  return false;
+}
+
+// Keep this separate from the disk snapshot. Quota refreshes can reorder List
+// or change labels, but never justify a changed identity after a failed write.
+function recoveryListIdentity(snap, fromRowId) {
+  if (!Array.isArray(snap?.rows) || !Array.isArray(snap.activity?.listCurrent)) return null;
+  const ids = new Set();
+  const rows = [];
+  for (const row of snap.rows) {
+    const id = normalizeAccountId(row.id);
+    if (!id || ids.has(id)) return null;
+    ids.add(id);
+    rows.push({
+      id,
+      email: identityKey(row.email),
+      workspaceAccountId: normalizeAccountId(row.workspaceAccountId),
+      providerUserId: normalizeAccountId(row.providerUserId),
+      plan: normalizePlan(row.plan),
+      current: row.current === true,
+    });
+  }
+  if (fromRowId && !ids.has(fromRowId)) return null;
+  rows.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return { rows, fromRowId, currentId: snap.currentAccount?.id ?? null };
+}
+
+function verifyNoWriteSince(cockpitDir, platform, baseline, opts, preReadAfter = null) {
+  try {
+    const after = preReadAfter || readPlatformSwitchActivity(cockpitDir, platform);
+    if (strictStateHasReadGap(baseline?.strictState) || strictStateHasReadGap(after?.strictState)) {
+      return { confirmedAbsent: false, reason: "state_read_unverified" };
+    }
+    if (!isDeepStrictEqual(after.strictState, baseline.strictState)) {
+      return { confirmedAbsent: false, reason: "strict_state_changed_after_error" };
+    }
+    const signals = switchActivitySignals(after, baseline, opts);
+    if (signals.size > 0) {
+      return { confirmedAbsent: false, reason: "state_changed_after_error", signals: [...signals] };
+    }
+    // Any List baseline requires a fresh List, even when no account is marked current.
+    if (baseline.listCurrent) {
+      if (!isDeepStrictEqual(after.listCurrent, baseline.listCurrent)) {
+        return { confirmedAbsent: false, reason: "list_current_changed_after_error" };
+      }
+      const baseAllTimes = [...baseline.times.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      const afterAllTimes = [...after.times.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      if (!isDeepStrictEqual(afterAllTimes, baseAllTimes)) {
+        return { confirmedAbsent: false, reason: "list_times_changed_after_error" };
+      }
+    }
+    return { confirmedAbsent: true, after };
+  } catch (err) {
+    return { confirmedAbsent: false, reason: redactSensitiveText(err?.message || String(err)) };
+  }
+}
+
+async function waitForCodexProcessProbeSettlement(beforePids = [], timeoutMs = CODEX_PROBE_SETTLE_TIMEOUT_MS) {
+  if (process.platform !== "win32") {
+    await sleepMs(300);
+    return { settled: true };
+  }
+  const cleanBefore = [...new Set(beforePids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  const budgetMs = Math.max(500, Math.min(15_000, Math.trunc(timeoutMs)));
+  const psScript = `
+$beforeSet = [System.Collections.Generic.HashSet[int]]::new()
+foreach ($b in @(${cleanBefore.join(", ")})) { [void]$beforeSet.Add([int]$b) }
+$deadline = [DateTime]::UtcNow.AddMilliseconds(${budgetMs})
+$cleanStreak = 0
+$stableUnreadableStreak = 0
+$prevUnreadable = -1
+$prevAliveBefore = -1
+$last = @{ count = 0; unreadableCount = 0; aliveBeforeCount = 0; orphanedChildCount = 0; settled = $false }
+while ($true) {
+  $procs = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" -ErrorAction Stop)
+  $liveIds = [System.Collections.Generic.HashSet[int]]::new()
+  foreach ($p in $procs) { [void]$liveIds.Add([int]$p.ProcessId) }
+  $unreadable = 0
+  $aliveBefore = 0
+  $orphaned = 0
+  foreach ($p in $procs) {
+    $pidNum = [int]$p.ProcessId
+    $ppidNum = [int]$p.ParentProcessId
+    if ($beforeSet.Contains($pidNum)) { $aliveBefore++ }
+    if ($beforeSet.Contains($ppidNum) -and -not $liveIds.Contains($ppidNum)) { $orphaned++ }
+    if ([string]::IsNullOrWhiteSpace([string]$p.ExecutablePath) -or [string]::IsNullOrWhiteSpace([string]$p.CommandLine)) {
+      $unreadable++
+    }
+  }
+  $last = @{
+    count = $procs.Count
+    unreadableCount = $unreadable
+    aliveBeforeCount = $aliveBefore
+    orphanedChildCount = $orphaned
+    settled = $false
+  }
+  if ($unreadable -eq 0 -and $orphaned -eq 0 -and ($prevAliveBefore -eq -1 -or $aliveBefore -eq $prevAliveBefore)) {
+    $cleanStreak++
+    if ($cleanStreak -ge 2) {
+      $last.settled = $true
+      break
+    }
+  } else {
+    $cleanStreak = 0
+    if ($unreadable -gt 0 -and $unreadable -eq $prevUnreadable -and $aliveBefore -eq 0 -and $orphaned -eq 0) {
+      $stableUnreadableStreak++
+      if ($stableUnreadableStreak -ge 6) { break }
+    } else {
+      $stableUnreadableStreak = 0
+    }
+    $prevUnreadable = $unreadable
+  }
+  $prevAliveBefore = $aliveBefore
+  if ([DateTime]::UtcNow -ge $deadline) { break }
+  Start-Sleep -Milliseconds 250
+}
+Write-Output ('COCKPIT_PROBE_JSON:' + ($last | ConvertTo-Json -Compress))
+`;
+  try {
+    return runWindowsPowerShellJson(psScript, budgetMs + 5_000, { errorAction: "Stop" });
+  } catch (err) {
+    await sleepMs(1_000);
+    return {
+      settled: false,
+      probeError: redactSensitiveText(err?.message || String(err)),
+    };
+  }
+}
+
+async function executeSwitchWithRecovery({
+  server,
+  opts,
+  target,
+  preSwitchDesktop,
+  preSwitchDesktopOut,
+  startActivity,
+  snap,
+  lockContended = false,
+  checkDrain = checkActiveSessions,
+  readSnapshot = readAccountSnapshot,
+  observe = observeSwitch,
+  waitForSettlement = waitForCodexProcessProbeSettlement,
+  callAutomation = callCockpitAutomation,
+  isPidStillAlive = isPidAlive,
+}) {
+  const preSwitchPids = (preSwitchDesktop.runningInstances || []).map((i) => i.pid);
+  const receiptFailure = (errorText, extra = {}) => ({
+    kind: "response",
+    exitCode: 1,
+    payload: {
+      ok: false,
+      switched: false,
+      platform: opts.platform,
+      reason: "switch_receipt_unconfirmed",
+      remediation: RECEIPT_RECOVERY,
+      ...(errorText ? { error: errorText } : {}),
+      ...extra,
+    },
+  });
+  const probeFailure = (errorText, retriesUsed, settleInfo = null) => {
+    const desktopClosedBeforeFailure = Boolean(
+      preSwitchDesktop.wasRunningBeforeSwitch &&
+        preSwitchPids.length > 0 &&
+        preSwitchPids.every((pid) => !isPidStillAlive(pid)),
+    );
+    return {
+      kind: "response",
+      exitCode: 3,
+      payload: {
+        ok: false,
+        switched: false,
+        platform: opts.platform,
+        reason: "codex_process_probe_failed",
+        writeConfirmedAbsent: true,
+        switchProbeRetries: retriesUsed,
+        ...(desktopClosedBeforeFailure ? { desktopClosedBeforeFailure: true } : {}),
+        ...(settleInfo ? { probeSettlement: settleInfo } : {}),
+        remediation: CODEX_PROBE_RECOVERY,
+        error: errorText,
+      },
+    };
+  };
+
+  // Pre-attempt-0 drain and verified baseline capture (zero unverified window before write)
+  if (!opts.ignoreRunning) {
+    const preWriteDrain = await checkDrain(opts);
+    if (!preWriteDrain.clearToSwitch) {
+      return {
+        kind: "drain_blocked",
+        drainCheck: preWriteDrain,
+        prefixNote: "A new active session started (or drain probe failed) during quota refresh.",
+      };
+    }
+  }
+  const initialStateOut = {};
+  const initialExternal = await observe(
+    server,
+    opts,
+    startActivity,
+    snap,
+    preSwitchDesktopOut,
+    lockContended,
+    target,
+    initialStateOut,
+  );
+  if (initialExternal) {
+    return { kind: "response", exitCode: initialExternal.ok ? 0 : 1, payload: initialExternal };
+  }
+  const verifiedBaselineSnap = initialStateOut.latest;
+  const verifiedBaseline = verifiedBaselineSnap?.activity;
+  const baselineList = verifiedBaseline && recoveryListIdentity(
+    verifiedBaselineSnap, detectExternalSwitch(opts, verifiedBaselineSnap).fromRowId,
+  );
+  if (!baselineList || !baselineList.rows.some((row) => row.id === target.id)) {
+    return receiptFailure("Unable to capture verified pre-write baseline snapshot.");
+  }
+
+  const diskBaseline = { ...verifiedBaseline, listCurrent: undefined };
+
+  // Every retry and every zero-write result requires the same original disk
+  // and List identities. A busy reply also needs all available change signals.
+  async function verifyRecoveryState({ collectSignals = false } = {}) {
+    const signals = new Set();
+    let latest = verifiedBaseline;
+    function inspectActivity(activity) {
+      latest = activity;
+      if (!collectSignals) return;
+      for (const signal of switchActivitySignals(activity, verifiedBaseline, opts)) signals.add(signal);
+      if (strictStateHasReadGap(activity.strictState) || strictStateHasReadGap(verifiedBaseline.strictState)) {
+        signals.add("identity_unverified");
+      }
+    }
+    let diskUnchanged = false;
+    try {
+      // Check before the network round trip as well as in the live snapshot.
+      const disk = readPlatformSwitchActivity(server.cockpitDir, opts.platform);
+      inspectActivity(disk);
+      diskUnchanged = verifyNoWriteSince(server.cockpitDir, opts.platform, diskBaseline, opts, disk).confirmedAbsent;
+    } catch {
+      signals.add("identity_unverified");
+    }
+    if (!diskUnchanged && !collectSignals) return { confirmedAbsent: false };
+    let confirmedAbsent = false;
+    try {
+      const live = await readSnapshot(server, opts);
+      inspectActivity(live.activity);
+      const ext = detectExternalSwitch(opts, live);
+      const list = recoveryListIdentity(live, ext.fromRowId);
+      if (!list || ext.sourceUnverified || ext.multipleCurrent) signals.add("identity_unverified");
+      if (ext.switchedExternally || !isDeepStrictEqual(list, baselineList)) signals.add("source_identity");
+      if (!isDeepStrictEqual(live.activity.listCurrent, verifiedBaseline.listCurrent)) signals.add("list.current");
+      const check = verifyNoWriteSince(server.cockpitDir, opts.platform, verifiedBaseline, opts, live.activity);
+      confirmedAbsent = diskUnchanged && check.confirmedAbsent && signals.size === 0;
+    } catch {
+      signals.add("identity_unverified");
+    }
+    if (!confirmedAbsent && !signals.size) signals.add("identity_unverified");
+    return { confirmedAbsent, signals, latestSwitchAtIso: latest?.latestSwitchAtIso };
+  }
+
+  let switchProbeRetries = 0;
+  let lastProbeError = "";
+  const switchCommand = buildPlatformCommand("switch", opts.platform, { accountId: target.id });
+
+  for (let attempt = 0; ; attempt++) {
+    if (attempt > 0) {
+      let retryDrain;
+      try {
+        if (!opts.ignoreRunning) retryDrain = await checkDrain(opts);
+      } catch {
+        return receiptFailure(lastProbeError);
+      }
+      // Draining can take seconds. Verify after it, even when it found a blocker.
+      if (!(await verifyRecoveryState()).confirmedAbsent) return receiptFailure(lastProbeError);
+      if (!opts.ignoreRunning && !retryDrain?.clearToSwitch) {
+        return {
+          kind: "drain_blocked",
+          drainCheck: retryDrain,
+          prefixNote: "A new active session started (or drain probe failed) while waiting for Codex process teardown.",
+        };
+      }
+      switchProbeRetries += 1;
+    }
+
+    let switchResult;
+    try {
+      switchResult = await callAutomation(server, switchCommand, Math.max(opts.timeoutMs, 120_000));
+    } catch (err) {
+      const errCode = err instanceof CockpitAutomationError ? err.code : "";
+      const errText = redactSensitiveText(err?.message || String(err));
+
+      if (errCode === "switch_busy") {
+        const busy = await verifyRecoveryState({ collectSignals: true });
+        return {
+          kind: "response",
+          exitCode: 1,
+          payload: {
+            ok: false,
+            switched: false,
+            platform: opts.platform,
+            reason: "external_switch_detected",
+            switchDetected: {
+              observedAtIso: new Date(opts.observedAtMs).toISOString(),
+              detectedAtIso: new Date().toISOString(),
+              latestSwitchAtIso: busy.latestSwitchAtIso,
+              signals: ["cockpit_switch_busy", ...busy.signals],
+            },
+            remediation: EXTERNAL_RECOVERY,
+            error: errText,
+          },
+        };
+      }
+
+      if (errCode === "CODEX_PROCESS_PROBE_FAILED" && opts.platform === "codex") {
+        lastProbeError = errText;
+        if (!(await verifyRecoveryState()).confirmedAbsent) return receiptFailure(errText);
+        if (attempt < CODEX_PROBE_RETRY_MAX) {
+          const settleRes = await waitForSettlement(preSwitchPids);
+          if (!settleRes || settleRes.settled !== true) {
+            if (!(await verifyRecoveryState()).confirmedAbsent) return receiptFailure(errText);
+            return probeFailure(errText, switchProbeRetries, settleRes || { settled: false });
+          }
+          continue;
+        }
+        return probeFailure(errText, switchProbeRetries);
+      }
+
+      if (errCode === "CODEX_SWITCH_AUTH_REQUIRED" && opts.platform === "codex") {
+        if ((await verifyRecoveryState()).confirmedAbsent) {
+          return {
+            kind: "response",
+            exitCode: 1,
+            payload: {
+              ok: false,
+              switched: false,
+              platform: opts.platform,
+              reason: "target_reauth_required",
+              writeConfirmedAbsent: true,
+              targetAccount: target,
+              remediation: TARGET_REAUTH_RECOVERY,
+              error: errText,
+            },
+          };
+        }
+      }
+
+      return receiptFailure(errText);
+    }
+
+    if (!isValidSwitchReceipt(switchResult, opts.platform, target.id)) {
+      return receiptFailure("", { cockpitReceipt: sanitizeReceipt(switchResult) });
+    }
+    return { kind: "switched", switchResult, switchProbeRetries };
+  }
 }
 
 async function ensureValidLivePlatformIfNeeded(server, opts) {
@@ -4984,7 +6488,14 @@ async function main() {
     const server = readServerConfig();
     const livePlatforms = await callCockpitAutomation(server, { operation: "platforms" }, opts.timeoutMs);
     writeBoundedJson(
-      { ok: true, source: "cockpit_live", appVersion: server.appVersion, count: livePlatforms.length, platforms: livePlatforms },
+      {
+        ok: true,
+        source: "cockpit_live",
+        appVersion: server.appVersion,
+        ...(server.automationFeatures.length > 0 ? { automationFeatures: server.automationFeatures } : {}),
+        count: livePlatforms.length,
+        platforms: livePlatforms,
+      },
       opts.maxChars,
     );
     return;
@@ -5182,10 +6693,20 @@ async function main() {
         );
       }
       const targetQuotaBroken =
-        target.quotaStatus === "failed" || target.quotaStatus === "unavailable" || target.quotaStatus === "unknown";
+        isUnverifiedQuotaStatus(target.quotaStatus) ||
+        target.windowParseError === true ||
+        target.accountForbidden === true ||
+        target.rateLimited === true;
+      const confirmedCreditTarget = Boolean(
+        !target.accountForbidden &&
+          !target.rateLimited &&
+          !targetQuotaBroken &&
+          (target.includedQuotaExhausted || target.creditOnly) &&
+          target.extraCredits?.actionable,
+      );
       const exhaustedSource = effectiveExhaustedIds.has(target.id);
       const targetUnverifiedOrEmpty =
-        exhaustedSource || targetQuotaBroken || (!target.usable && !target.extraCredits?.actionable);
+        exhaustedSource || targetQuotaBroken || (!target.usable && !confirmedCreditTarget);
       if ((targetUnverifiedOrEmpty || (!target.usable && !opts.forceCurrent)) && (await checkActivity())) return;
       if (targetUnverifiedOrEmpty) {
         writeBoundedJson(
@@ -5196,9 +6717,13 @@ async function main() {
             reason: "explicit_target_unusable",
             remediation: exhaustedSource
               ? "The explicit target is the exhausted source account. Select another verified plan account."
+              : target.accountForbidden
+              ? "Explicit target account is marked forbidden; resolve account access before switching."
+              : target.rateLimited
+              ? "Explicit target account is currently rate-limited; wait for the rate limit to clear or select another healthy account."
               : targetQuotaBroken
-              ? "Explicit target account quota status is failed/unavailable/unknown; resolve account health before switching."
-              : "Explicit target account has neither usable included periodic quota nor actionable Credits; pick another healthy account or wait for its reset window.",
+              ? "Explicit target account quota status or window values could not be verified; resolve account health before switching."
+              : "Explicit target account has neither usable included periodic quota nor confirmed actionable Credits; pick another healthy account or wait for its reset window.",
             targetAccount: target,
             nextEarliestResetAt: summarizeQuotas(effectiveRows, snap.nowSec).nextEarliestResetAt,
           },
@@ -5236,13 +6761,21 @@ async function main() {
         const anyHealthyInPool = effectiveRows.some((r) => r.usable);
         const anyQuotaUnverified = effectiveRows.some(
           (r) =>
-            r.quotaStatus === "failed" ||
-            r.quotaStatus === "unavailable" ||
-            r.quotaStatus === "unknown" ||
+            isUnverifiedQuotaStatus(r.quotaStatus) ||
+            r.windowParseError === true ||
             (!r.usable && !r.includedQuotaExhausted && !r.creditOnly),
         );
         const accountsWithCreditsOnly = effectiveRows
-          .filter((r) => !r.usable && r.extraCredits?.actionable)
+          .filter(
+            (r) =>
+              !r.usable &&
+              !r.accountForbidden &&
+              !r.rateLimited &&
+              !isUnverifiedQuotaStatus(r.quotaStatus) &&
+              !r.windowParseError &&
+              (r.includedQuotaExhausted || r.creditOnly) &&
+              r.extraCredits?.actionable,
+          )
           .map((r) => ({
             id: r.id,
             email: r.email,
@@ -5326,64 +6859,31 @@ async function main() {
       return;
     }
 
-    // Serialize the final drain, observation and one-shot write per platform.
+    // Serialize the final drain, observation and write per platform.
     let switchResult;
+    let switchProbeRetries = 0;
     const lock = await acquireSwitchLock(server, opts);
     try {
-      if (!opts.ignoreRunning) {
-        const preWriteDrain = await checkActiveSessions(opts);
-        if (!preWriteDrain.clearToSwitch) {
-          await emitDrainBlockedResponse(
-            server,
-            opts,
-            preWriteDrain,
-            "A new active session started (or drain probe failed) during quota refresh.",
-          );
-          return;
-        }
-      }
-      if (await checkActivity(lock.contended, target)) return;
-
-      try {
-        switchResult = await callCockpitAutomation(
-          server,
-          {
-            operation: "switch",
-            platform: opts.platform,
-            accountId: target.id,
-          },
-          Math.max(opts.timeoutMs, 120_000),
-        );
-      } catch (err) {
-        writeBoundedJson(
-          {
-            ok: false,
-            switched: false,
-            platform: opts.platform,
-            reason: "switch_receipt_unconfirmed",
-            remediation: RECEIPT_RECOVERY,
-            error: redactSensitiveText(err?.message || String(err)),
-          },
-          opts.maxChars,
-          1,
-        );
+      const outcome = await executeSwitchWithRecovery({
+        server,
+        opts,
+        target,
+        preSwitchDesktop,
+        preSwitchDesktopOut,
+        startActivity,
+        snap,
+        lockContended: lock.contended,
+      });
+      if (outcome.kind === "drain_blocked") {
+        await emitDrainBlockedResponse(server, opts, outcome.drainCheck, outcome.prefixNote);
         return;
       }
-      if (!isValidSwitchReceipt(switchResult, opts.platform, target.id)) {
-        writeBoundedJson(
-          {
-            ok: false,
-            switched: false,
-            platform: opts.platform,
-            reason: "switch_receipt_unconfirmed",
-            remediation: RECEIPT_RECOVERY,
-            cockpitReceipt: sanitizeReceipt(switchResult),
-          },
-          opts.maxChars,
-          1,
-        );
+      if (outcome.kind === "response") {
+        writeBoundedJson(outcome.payload, opts.maxChars, outcome.exitCode);
         return;
       }
+      switchResult = outcome.switchResult;
+      switchProbeRetries = outcome.switchProbeRetries;
     } finally {
       lock.release();
     }
@@ -5394,6 +6894,7 @@ async function main() {
         server.cockpitDir,
         opts,
         preSwitchDesktop,
+        switchResult,
       );
     } catch (err) {
       instanceRestart = {
@@ -5410,6 +6911,7 @@ async function main() {
       {
         ok: !restartFailed,
         switched: true,
+        ...(switchProbeRetries > 0 ? { switchProbeRetries } : {}),
         ...(restartFailed
           ? {
               reason: "switched_but_instance_restart_failed",
@@ -5437,14 +6939,22 @@ async function main() {
 }
 
 export {
+  CockpitAutomationError,
   PLATFORMS,
   PLATFORM_DESKTOP_SPECS,
   buildCompactSyncHint,
+  buildPlatformCommand,
   buildPostSwitchSyncHint,
   checkActiveSessions,
+  collectWindowsProbeExeNames,
   detectExternalSwitch,
   evaluatePlatformQuota,
+  executeSwitchWithRecovery,
+  extractPosixExecutableFromCmd,
+  formatBoundedJson,
   isCliOrDaemonProcess,
+  isCodexRenewal,
+  isTargetPlatformHostAncestor,
   isValidSwitchReceipt,
   loadPlatformStatus,
   matchingProcessNames,
@@ -5453,11 +6963,13 @@ export {
   rankCandidates,
   readPlatformSwitchActivity,
   redactSensitiveText,
+  resolveMacAppBundleRoot,
   resolveRowByLocalCodex,
   sanitizeDesktopForOutput,
   sanitizePayloadForPublic,
   sanitizeReceipt,
   snapshotPlatformDesktopInstances,
+  verifyNoWriteSince,
 };
 
 function cliEntryPath(filePath) {

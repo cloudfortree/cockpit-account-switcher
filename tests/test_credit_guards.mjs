@@ -11,20 +11,31 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  CockpitAutomationError,
   PLATFORMS,
   PLATFORM_DESKTOP_SPECS,
   buildCompactSyncHint,
+  buildPlatformCommand,
+  collectWindowsProbeExeNames,
   detectExternalSwitch,
   evaluatePlatformQuota,
+  executeSwitchWithRecovery,
+  extractPosixExecutableFromCmd,
+  formatBoundedJson,
   isCliOrDaemonProcess,
+  isCodexRenewal,
+  isTargetPlatformHostAncestor,
+  isValidSwitchReceipt,
   loadPlatformStatus,
   matchingProcessNames,
   observeSwitch,
   peekCurrentAccountRiskForGate1,
   readPlatformSwitchActivity,
   redactSensitiveText,
+  resolveMacAppBundleRoot,
   sanitizePayloadForPublic,
   snapshotPlatformDesktopInstances,
+  verifyNoWriteSince,
 } from "../scripts/cockpit_switch.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -164,14 +175,19 @@ function createMockCockpitServer(handler) {
                 },
               };
             } catch (err) {
+              const errPayload = {
+                requestId: msg.payload.requestId,
+                code: typeof err?.code === "string" && err.code ? err.code : "mock_error",
+                message: err.message || String(err),
+              };
+              if (!Object.prototype.hasOwnProperty.call(err || {}, "rawStatus")) {
+                errPayload.status = "error";
+              } else if (err.rawStatus !== undefined) {
+                errPayload.status = err.rawStatus;
+              }
               respObj = {
                 type: "response.automation",
-                payload: {
-                  requestId: msg.payload.requestId,
-                  status: "error",
-                  code: "mock_error",
-                  message: err.message || String(err),
-                },
+                payload: errPayload,
               };
             }
             const out = Buffer.from(JSON.stringify(respObj), "utf8");
@@ -200,7 +216,48 @@ function createMockCockpitServer(handler) {
   });
 }
 
+// A Codex-hosted runner must first demonstrate that the real CLI blocks it.
+// Only the isolated mock server's quota/switch fixtures need a separate desktop.
+let codexDesktopFixture = [];
+async function checkTestHost() {
+  const instances = await runCli(["instances", "--platform", "codex", "--public-safe"], envBase);
+  assert.equal(instances.code, 0, instances.stderr);
+  assert.ok(!instances.json.processProbeError, instances.json.processProbeError);
+  if (!instances.json.callerHostProtected) return;
+  commandTrace = [];
+  const blocked = await runCli(["switch", "--platform", "codex", "--ignore-running", "--dry-run"], envBase);
+  assert.equal(blocked.code, 3);
+  assert.equal(blocked.json.reason, "caller_host_session_active");
+  assert.deepEqual(commandTrace, []);
+  // Model an idle desktop only for the initial inventory. Leave settlement,
+  // named process probes and the dynamic-platform ancestor test on the real OS.
+  const idleDesktop = `
+    import childProcess from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const exec = childProcess.execFileSync;
+    childProcess.execFileSync = (file, args, options) => {
+      if (process.platform === "win32" && args.includes("-EncodedCommand")) {
+        const body = Buffer.from(args.at(-1), "base64").toString("utf16le");
+        if (body.includes("$ppids = @(Get-CimInstance Win32_Process")) {
+          return 'COCKPIT_PROBE_JSON:{"ppids":[],"processes":[],"storePackage":null}';
+        }
+      }
+      if (file === "ps" && ["pid=,ppid=,args=", "pid=,comm="].includes(args.at(-1))) return "";
+      return exec(file, args, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  codexDesktopFixture = ["--import", "data:text/javascript," + encodeURIComponent(idleDesktop)];
+  console.log("Verified native Codex host rejection with zero requests. Using isolated desktop data for mock Codex switches.");
+}
+
 async function runCli(args, envExtra, nodeArgs = []) {
+  if (codexDesktopFixture.length && args[0] === "switch" && args[args.indexOf("--platform") + 1] === "codex") {
+    assert.equal(envExtra.COCKPIT_SERVER_JSON, path.join(cockpitHome, "server.json"));
+    assert.equal(envExtra.COCKPIT_TOOLS_HOME, cockpitHome);
+    assert.equal(JSON.parse(fs.readFileSync(envExtra.COCKPIT_SERVER_JSON, "utf8")).ws_port, port);
+    nodeArgs = [...codexDesktopFixture, ...nodeArgs];
+  }
   try {
     const { stdout } = await execFileAsync(process.execPath, [...nodeArgs, SCRIPT, ...args], {
       encoding: "utf8",
@@ -226,6 +283,7 @@ function buildSampleQuotaForPlatform(platform, mode, nowSec) {
   if (mode === "empty") return { status: "available", updatedAt: nowSec, data: {} };
   if (mode === "credit_only") {
     if (platform === "codex") return { status: "available", updatedAt: nowSec, data: { providerUsage: { balance: 25 } } };
+    if (platform === "gemini_desktop") return { status: "available", updatedAt: nowSec, data: { overageCreditsRemaining: 12.5 } };
     if (platform === "claude_manager") return { status: "available", updatedAt: nowSec, data: { extraUsage: { enabled: true, limitCents: 500, usedCents: 0 } } };
     if (platform === "windsurf") return { status: "available", updatedAt: nowSec, data: { flexCredits: { enabled: true, balance: 20 } } };
     if (platform === "cursor") return { status: "available", updatedAt: nowSec, data: { onDemand: { enabled: true, limit: 50, used: 0 } } };
@@ -240,6 +298,16 @@ function buildSampleQuotaForPlatform(platform, mode, nowSec) {
       status: "available",
       updatedAt: nowSec,
       data: { hourly: { remainingPercent: healthy ? 80 : 0, resetAt: futureReset }, weekly: { remainingPercent: 90, resetAt: nowSec + 86400 } },
+    };
+  }
+  if (platform === "gemini_desktop") {
+    return {
+      status: "available",
+      updatedAt: nowSec,
+      data: {
+        fiveHour: { usedPercent: healthy ? 25 : 100, resetAt: futureReset },
+        weekly: { usedPercent: 10, resetAt: nowSec + 86400 },
+      },
     };
   }
   if (platform === "antigravity" || platform === "antigravity_ide") {
@@ -268,7 +336,7 @@ function buildSampleQuotaForPlatform(platform, mode, nowSec) {
   if (platform === "kiro" || platform.startsWith("qoder")) {
     return { status: "available", updatedAt: nowSec, data: { credits: { total: 100, remaining: healthy ? 50 : 0 }, resetAt: futureReset } };
   }
-  if (platform === "zcode") {
+  if (platform === "zcode" || platform === "t3code") {
     return { status: "available", updatedAt: nowSec, data: { total: 100, remaining: healthy ? 50 : 0, resetAt: futureReset } };
   }
   if (platform === "zed") {
@@ -303,15 +371,35 @@ const { server, port } = await createMockCockpitServer(async (cmd) => {
   commandTrace.push(`${cmd.operation}:${cmd.accountId || cmd.platform || ""}`);
   if (typeof scenario.onCommand === "function") await scenario.onCommand(cmd);
   if (cmd.operation === "platforms") return scenario.platforms || [...PLATFORMS, "future_ai"];
-  if (cmd.operation === "list") return scenario.accounts || [];
-  if (cmd.operation === "quota") {
+  if (cmd.operation === "list" && cmd.platform === "codebuddy_cn_cli") {
+    const err = new Error("invalid platform for generic list");
+    err.code = "invalid_platform";
+    throw err;
+  }
+  if (cmd.operation === "quota" && cmd.platform === "codebuddy_cn_cli") {
+    const err = new Error("invalid platform for generic quota");
+    err.code = "invalid_platform";
+    throw err;
+  }
+  if (cmd.operation === "switch" && cmd.platform === "codebuddy_cn_cli") {
+    const err = new Error("invalid platform for generic switch");
+    err.code = "invalid_platform";
+    throw err;
+  }
+  if (cmd.operation === "list" || cmd.operation === "list_codebuddy_cn_cli") return scenario.accounts || [];
+  if (cmd.operation === "quota" || cmd.operation === "codebuddy_cn_cli_quota") {
     const q = (cmd.refresh ? scenario.liveQuotas?.[cmd.accountId] : undefined) ?? scenario.quotas[cmd.accountId];
     if (q instanceof Error) throw q;
+    if (q && typeof q === "object" && "quota" in q) return q;
     return { quota: q };
   }
-  if (cmd.operation === "switch") {
+  if (cmd.operation === "switch" || cmd.operation === "launch_codebuddy_cn_cli") {
+    if (typeof scenario.onSwitch === "function") return await scenario.onSwitch(cmd);
     if (scenario.switchError instanceof Error) throw scenario.switchError;
     if (scenario.switchReceipt !== undefined) return scenario.switchReceipt;
+    if (cmd.operation === "launch_codebuddy_cn_cli") {
+      return { platform: "codebuddy_cn_cli", accountId: cmd.accountId, effect: "cli_launch_dispatched", warnings: [] };
+    }
     return { effect: "client_credentials_applied", accountId: cmd.accountId };
   }
   return {};
@@ -463,6 +551,9 @@ async function testCreditGuards() {
   r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
   assert.equal(r.code, 3);
   assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.equal(r.json.creditRiskError, "cockpit_omits_client_credit_flags");
+  assert.match(r.json.remediation, /wait non-blockingly.*rather than halting immediately/i);
+  assert.match(r.json.remediation, /cannot be confirmed either, pause and report/i);
   fs.unlinkSync(rolloutPath);
   console.log("PASS Test 05: Gate 1 isolates backup failures and reports unknown risk when Credits omitted");
 
@@ -750,6 +841,8 @@ async function testCreditGuards() {
   r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
   assert.equal(r.code, 3);
   assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.match(r.json.remediation, /otherwise pause and report/i);
+  assert.doesNotMatch(r.json.remediation, /rather than halting immediately/i);
 
   writeLocalCodexAuth(codexHome, {
     email: "different@example.com",
@@ -761,6 +854,8 @@ async function testCreditGuards() {
   r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
   assert.equal(r.code, 3);
   assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.match(r.json.remediation, /otherwise pause and report/i);
+  assert.doesNotMatch(r.json.remediation, /rather than halting immediately/i);
   assert.equal(r.json.creditBurnWarning, undefined);
   clearLocalCodexAuth(codexHome);
   fs.unlinkSync(rolloutPath);
@@ -1545,29 +1640,29 @@ async function testCreditGuards() {
   // Numeric identity/receipt ID fields (accepted by isValidSwitchReceipt via String coercion) must also be masked under --public-safe
   scenario = {
     accounts: [
-      { id: "970013651", email: "a@example.com", name: "SrcNum", plan: "team", current: true },
-      { id: "970013652", email: "b@example.com", name: "DstNum", plan: "team", current: false },
+      { id: "100000001", email: "a@example.com", name: "SrcNum", plan: "team", current: true },
+      { id: "100000002", email: "b@example.com", name: "DstNum", plan: "team", current: false },
     ],
     quotas: {
-      "970013651": { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } } },
-      "970013652": { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 100, resetAt: now + 3600 } } },
+      "100000001": { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } } },
+      "100000002": { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 100, resetAt: now + 3600 } } },
     },
     switchReceipt: {
       effect: "client_credentials_applied",
-      accountId: 970013652,
-      account_id: 970013652,
-      targetAccountId: 970013652,
-      target_account_id: 970013652,
-      switchedAccountId: 970013652,
-      switched_account_id: 970013652,
-      userId: 880012345,
+      accountId: 100000002,
+      account_id: 100000002,
+      targetAccountId: 100000002,
+      target_account_id: 100000002,
+      switchedAccountId: 100000002,
+      switched_account_id: 100000002,
+      userId: 200000001,
     },
   };
   r = await runCli(["switch", "--platform", "codex", "--no-restart-instances", "--allow-switch", "--public-safe"], envBase);
   assert.equal(r.code, 0);
-  assert.ok(!r.raw.includes("970013652"), "numeric receipt account IDs must be masked under --public-safe");
-  assert.ok(!r.raw.includes("970013651"), "numeric source account ID must be masked under --public-safe");
-  assert.ok(!r.raw.includes("880012345"), "numeric userId in receipt must be masked under --public-safe");
+  assert.ok(!r.raw.includes("100000002"), "numeric receipt account IDs must be masked under --public-safe");
+  assert.ok(!r.raw.includes("100000001"), "numeric source account ID must be masked under --public-safe");
+  assert.ok(!r.raw.includes("200000001"), "numeric userId in receipt must be masked under --public-safe");
   scenario.switchReceipt = undefined;
 
   // Verify Antigravity drain-check omits raw conversation summary title
@@ -1741,8 +1836,8 @@ async function testCreditGuards() {
   );
   console.log("PASS Test 39: macOS .app bundle path matches inner Contents/MacOS executable");
 
-  // Test 40: Full 23-platform matrix (healthy, exhausted, credit-only, empty) + Grok fail-closed + numeric string window parsing
-  assert.equal(PLATFORMS.length, 23);
+  // Test 40: Full 25-platform matrix (healthy, exhausted, credit-only, empty) + Grok fail-closed + numeric string window parsing
+  assert.equal(PLATFORMS.length, 25);
   for (const p of PLATFORMS) {
     const healthyEval = evaluatePlatformQuota(p, buildSampleQuotaForPlatform(p, "healthy", now), now);
     assert.equal(healthyEval.usable, true, `Platform ${p} healthy payload must be usable`);
@@ -1799,7 +1894,7 @@ async function testCreditGuards() {
     assert.equal(r.code, 0);
     assert.equal(r.json.accounts[0].usable, false, `CLI status for ${p} empty payload must fail closed`);
   }
-  console.log("PASS Test 40: All 23 built-in platforms matrix, Grok fail-closed, and string window parsing verified");
+  console.log("PASS Test 40: All 25 built-in platforms matrix, Grok fail-closed, and string window parsing verified");
 }
 
 async function testCliTransport() {
@@ -2397,14 +2492,21 @@ async function testSwitchGuards() {
   reset();
   scenario.quotas = { a: quota(80), b: quota(90), c: quota(80) };
   scenario.liveQuotas = { a: quota(80), b: quota(90), c: quota(80) };
-  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), token: "other" }), { flag: "wx" });
-  const releaseContend = setTimeout(() => { try { fs.unlinkSync(lock); } catch {} }, 180);
+  let releaseContend = null;
+  let contendArmed = false;
+  scenario.onCommand = (cmd) => {
+    if (!contendArmed && cmd.operation === "quota") {
+      contendArmed = true;
+      fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), token: "other" }), { flag: "wx" });
+      releaseContend = setTimeout(() => { try { fs.unlinkSync(lock); } catch {} }, 180);
+    }
+  };
   try {
     const r2 = await run("--force-current", "--to", "b");
     assertObserved(r2, "external_switch_detected", "a");
     assert.deepEqual(r2.json.switchDetected.signals, ["platform_lock"]);
   } finally {
-    clearTimeout(releaseContend);
+    if (releaseContend) clearTimeout(releaseContend);
     fs.rmSync(lock, { force: true });
   }
 
@@ -3164,7 +3266,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
     assert.equal(midRenewal.ok, true);
     assert.equal(midRenewal.reason, "already_switched_externally");
 
-    // P1-2: Same-email local match without UUID mapping cannot pass when Cockpit marks a third account current.
+    // Same-email local match without UUID mapping cannot pass when Cockpit marks a third account current.
     reset();
     setAuth({ email: "dual@example.com", planType: "team", userId: "user-dual", workspaceAccountId: "ws-team" }, observed + 4);
     const sameEmailThirdCurrent = await observe({ fromPlan: "plus" });
@@ -3172,14 +3274,14 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
     assert.equal(sameEmailThirdCurrent.reason, "external_identity_mismatch");
     assert.equal(sameEmailThirdCurrent.currentAccount?.id, "dual_team");
 
-    // P1-2 variant: Even with a single remaining row for the observed email, a plan mismatch against --from-plan
+    // Even with a single remaining row for the observed email, a plan mismatch against --from-plan
     // must still fail closed when Cockpit marks another account current.
     scenario.accounts = scenario.accounts.filter((a) => a.id !== "dual_plus");
     const sameEmailPlanOnly = await observe({ fromPlan: "plus" });
     assert.equal(sameEmailPlanOnly.ok, false);
     assert.equal(sameEmailPlanOnly.reason, "external_identity_mismatch");
 
-    // P1-3: Exact (workspace, email) conflict or duplicate with a different plan must block fallback to an unmapped row.
+    // Exact (workspace, email) conflict or duplicate with a different plan must block fallback to an unmapped row.
     for (const duplicate of [false, true]) {
       const [, , otherRow] = reset();
       if (duplicate) otherRow.workspaceAccountId = other.workspaceAccountId;
@@ -3227,7 +3329,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
     assert.match(spent.json.remediation, /read-only.*continue.*Credits/i);
 
     // With no current marker, refresh and exclude the plan-identified source on both paths.
-    // P2-1: Give dual_plus a strictly earlier reset so it would win if exclusion were dropped.
+    // Give dual_plus a strictly earlier reset so it would win if exclusion were dropped.
     gOther.current = false;
     scenario.quotas.dual_plus = { status: "available", updatedAt: now, data: { remainingPercent: 80, resetAt: now + 60 } };
     const refreshed = [];
@@ -3252,14 +3354,14 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
     assert.doesNotMatch(sanitizePayloadForPublic(
       "Active plan 'private-a' differs from --from-plan 'private-b'. Account 'private-c'."
     ), /private-/);
-    // P1-5 (Round 2): Closing quote followed by CJK punctuation, CJK text, '!', or double quotes must still redact,
+    // Closing quote followed by CJK punctuation, CJK text, '!', or double quotes must still redact,
     // while keeping embedded apostrophes intact and not swallowing adjacent quoted identifiers.
     const scrubbedCjk = sanitizePayloadForPublic(
       "account 'codex_priv_1'，请重试；account 'codex_priv_2'! workspace 'Owner's PrivSpace'，workspace=\"Double Priv\"；account 'codex_priv_3'请重试 account 'priv_a' and account 'priv_b'"
     );
     assert.doesNotMatch(scrubbedCjk, /codex_priv_|PrivSpace|Double Priv|priv_a|priv_b/);
     assert.match(scrubbedCjk, /，请重试；.*! .*'，workspace="\[REDACTED_REF:[0-9a-f]+\]"；.*请重试 .* and account '\[REDACTED_REF:[0-9a-f]+\]'/);
-    // P1-4 (Round 3): Possessives, embedded apostrophes, plural possessives, and multiline quoted IDs must redact.
+    // Possessives, embedded apostrophes, plural possessives, and multiline quoted IDs must redact.
     const poss = sanitizePayloadForPublic("account 'codex_priv_1's quota");
     assert.doesNotMatch(poss, /codex_priv_1/);
     assert.match(poss, /\[REDACTED_REF:[0-9a-f]+\]'s quota/);
@@ -3273,7 +3375,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
     const cliMultiline = await grok("--to", "priv_cli_1\npriv_cli_2", "--dry-run");
     assert.equal(cliMultiline.code, 1);
     assert.doesNotMatch(cliMultiline.stderr, /priv_cli_1|priv_cli_2/);
-    // P1-4 (Round 4): Nested quote containing a keyword prefix and plural possessive followed by contraction ("isn't").
+    // Nested quote containing a keyword prefix and plural possessive followed by contraction ("isn't").
     const nestedKeyword = sanitizePayloadForPublic("workspace 'Team Plan \"Plus\" for Alice' not found.");
     assert.doesNotMatch(nestedKeyword, /Team Plan|for Alice/);
     assert.match(nestedKeyword, /not found\.$/);
@@ -3287,7 +3389,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
     assert.match(escapedDouble, /^workspace "\[REDACTED_REF:[0-9a-f]+\]" not found\.$/);
     const unterminatedPair = sanitizePayloadForPublic("account 'priv_1' and account 'priv_2");
     assert.doesNotMatch(unterminatedPair, /priv_1|priv_2/);
-    // P1 (Round 5): Adjacent quoted fields starting with opening brackets or punctuation must not be mistaken for closing quotes.
+    // Adjacent quoted fields starting with opening brackets or punctuation must not be mistaken for closing quotes.
     for (const sample of [
       "account 'codex_priv_1' cannot read workspace '[Acme] Finance's quota.",
       "account 'codex_priv_1' cannot read workspace '(Acme) Finance's quota.",
@@ -3307,7 +3409,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
     assert.match(rejected.json.remediation, /do not retry.*write outcome.*read-only/i);
     assert.deepEqual(commandTrace.filter((c) => c.startsWith("switch:")), ["switch:dual_team"]);
 
-    // P1-4: priorQuota must not be reused when the same Cockpit ID changes plan/email/workspace between snap and latest.
+    // priorQuota must not be reused when the same Cockpit ID changes plan/email/workspace between snap and latest.
     {
       const [, , grokOther] = reset("grok");
       clearLocalCodexAuth(codexHome);
@@ -3327,7 +3429,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
       assert.equal(requery.currentAccount.usable, false);
       assert.equal(commandTrace.filter((c) => c === "quota:other").length, beforeRequery + 1);
 
-      // P1-4 (Round 2) + P2-3 (Round 3): Distinct emails on every row so emailSourceAmbiguous cannot mask mutation.
+      // Distinct emails on every row so emailSourceAmbiguous cannot mask mutation.
       commandTrace = [];
       scenario = {
         accounts: [
@@ -3360,7 +3462,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
       assert.ok(sameMutated.switchDetected.signals.includes("identity_unverified"));
       assert.equal(commandTrace.filter((c) => c === "quota:src_row").length, beforeSame + 1);
 
-      // P2-1 + P2-3 (Round 3): Mutate target row plan to an independent plan ('pro') while current row stays unchanged.
+      // Mutate target row plan to an independent plan ('pro') while current row stays unchanged.
       // Verify both --dry-run and pre-write --allow-switch block, signal source_identity, re-query current quota, and issue 0 writes.
       for (const modeFlag of ["--dry-run", "--allow-switch"]) {
         commandTrace = [];
@@ -3394,7 +3496,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
         assert.ok(!commandTrace.some((c) => c.startsWith("switch:")), modeFlag);
       }
 
-      // P1-2 (Round 3): Active row located via local auth (no current marker) loses its email on recheck -> must block.
+      // Active row located via local auth (no current marker) loses its email on recheck -> must block.
       commandTrace = [];
       scenario = {
         accounts: [
@@ -3419,7 +3521,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
       assert.equal(lostObs.reason, "external_identity_mismatch");
       assert.ok(lostObs.switchDetected.signals.includes("identity_unverified"));
 
-      // P1-2 (Round 4): Source row (no local auth, no current marker) loses its workspaceAccountId while --from-plan keeps same ID.
+      // Source row (no local auth, no current marker) loses its workspaceAccountId while --from-plan keeps same ID.
       clearLocalCodexAuth(codexHome);
       commandTrace = [];
       scenario = {
@@ -3461,7 +3563,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
       }
       assert.deepEqual(commandTrace.filter((c) => c.startsWith("quota:")), ["quota:other"]);
 
-      // P1-1: Static disagreement between SQLite index and List current marker blocks writes and returns Gate 1 unknown.
+      // Static disagreement between SQLite index and List current marker blocks writes and returns Gate 1 unknown.
       db.exec(`UPDATE account_index_state SET state = '{"current_id":"dual_plus"}';`);
       const [tRow, pRow, oRow] = reset();
       tRow.current = true;
@@ -3490,7 +3592,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
         assert.equal(unifiedObs.ok, false);
         assert.equal(unifiedObs.reason, "external_identity_mismatch");
 
-        // P1-1 (Round 2): Unified SQLite vs platform index.json conflict when platform SQLite has no current_id.
+        // Unified SQLite vs platform index.json conflict when platform SQLite has no current_id.
         udb.exec(`UPDATE current_refs SET account_id = 'dual_plus';`);
         db.exec(`UPDATE account_index_state SET state = '{}';`);
         fs.mkdirSync(indexJsonDir, { recursive: true });
@@ -3508,7 +3610,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
         fs.rmSync(unified, { force: true });
       }
 
-      // P1-2 (Round 2): Non-empty current_id not present in list rows blocks even when --from-plan resolves a source.
+      // Non-empty current_id not present in list rows blocks even when --from-plan resolves a source.
       db.exec(`UPDATE account_index_state SET state = '{"current_id":"missing_c"}';`);
       const [mTeam, mPlus] = reset();
       scenario.accounts = [mTeam, mPlus];
@@ -3525,7 +3627,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
         assert.equal(missingGate.status, "unknown");
       }
 
-      // P2-1 (Round 2): Case-only distinct account IDs between index and List are treated as distinct, not merged.
+      // Case-only distinct account IDs between index and List are treated as distinct, not merged.
       db.exec(`UPDATE account_index_state SET state = '{"current_id":"AcctA"}';`);
       clearLocalCodexAuth(codexHome);
       commandTrace = [];
@@ -3547,7 +3649,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
       assert.equal(caseObs.ok, false);
       assert.equal(caseObs.reason, "external_identity_mismatch");
 
-      // P1-3 (Round 2): Local plan fallback rejects conflicting known providerUserId on the matched source row.
+      // Local plan fallback rejects conflicting known providerUserId on the matched source row.
       db.exec(`DELETE FROM account_index_state;
         CREATE TABLE summaries(account_id TEXT, plan_type TEXT, provider_user_id TEXT);
         INSERT INTO summaries VALUES ('dual_plus', 'plus', 'user-different');`);
@@ -3561,13 +3663,13 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
       assert.equal(userConflict.ok, false);
       assert.equal(userConflict.reason, "external_identity_mismatch");
 
-      // P1-1 (Round 3): Explicit --from-plan without a local workspace UUID still rejects known providerUserId conflict.
+      // Explicit --from-plan without a local workspace UUID still rejects known providerUserId conflict.
       setAuth({ email: "dual@example.com", planType: "plus", userId: "user-dual", workspaceAccountId: null });
       const noWsUserConflict = await observe({ fromWorkspaceId: "", fromPlan: "plus" });
       assert.ok(noWsUserConflict, "explicit --from-plan without UUID must still reject providerUserId conflict");
       assert.equal(noWsUserConflict.ok, false);
       assert.equal(noWsUserConflict.reason, "external_identity_mismatch");
-      // P1-1 (Round 4): Missing local email (with matching plan/UUID or null UUID) must still reject providerUserId conflict.
+      // Missing local email (with matching plan/UUID or null UUID) must still reject providerUserId conflict.
       setAuth({ email: null, planType: "plus", userId: "user-dual", workspaceAccountId: null });
       const noEmailUserConflict = await observe({ fromWorkspaceId: "", fromPlan: "plus" });
       assert.ok(noEmailUserConflict, "missing local email must still reject providerUserId conflict");
@@ -3595,7 +3697,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
       assert.ok(proMismatch);
       assert.equal(proMismatch.reason, "external_identity_mismatch");
 
-      // P2-2 (Round 3): Platform SQLite account_index_state without singleton column must not fall back to stale index.json.
+      // Platform SQLite account_index_state without singleton column must not fall back to stale index.json.
       db.exec(`DROP TABLE account_index_state;
         CREATE TABLE account_index_state(state TEXT);
         INSERT INTO account_index_state VALUES ('{"current_id":"dual_plus"}');`);
@@ -3609,7 +3711,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
         fs.rmSync(indexJsonDir, { recursive: true, force: true });
       }
 
-      // P1-3 (Round 3): Unreadable/corrupt provider_current_accounts.sqlite must block writes and return Gate 1 unknown.
+      // Unreadable/corrupt provider_current_accounts.sqlite must block writes and return Gate 1 unknown.
       fs.writeFileSync(unified, "not-a-valid-sqlite-database");
       try {
         setAuth(plus);
@@ -3620,7 +3722,7 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
         const corruptGate = await peekCurrentAccountRiskForGate1(client, { platform: "codex", fromPlan: "plus", timeoutMs: 3000 });
         assert.equal(corruptGate.status, "unknown");
 
-        // P1-3 (Round 4): Unified index read error ONLY on the startup snapshot (recovered before snap/latest) still blocks.
+        // Unified index read error ONLY on the startup snapshot (recovered before snap/latest) still blocks.
         const startOnlyOpts = { ...base, fromPlan: "plus" };
         const startErr = readPlatformSwitchActivity(cockpitHome, "codex");
         assert.equal(startErr.current.readError, true);
@@ -3685,9 +3787,2346 @@ async function testDualPlanAndCrossEmailSwitch(includeCodexCli) {
   console.log("PASS Test 69: Plan-aware source checks, external switches, compact recovery and one-shot writes");
 }
 
+async function testGuardBoundaries(runCodexSubprocess) {
+  const now = Math.floor(Date.now() / 1000);
+
+  // Quota status normalization: reject unknown/non-string statuses, normalize casing/whitespace for available/stale
+  const pendingEval = evaluatePlatformQuota(
+    "codex",
+    { status: "pending", updatedAt: now, data: { hourly: { remainingPercent: 80, resetAt: now + 3600 } } },
+    now,
+  );
+  assert.equal(pendingEval.usable, false);
+  assert.equal(pendingEval.quotaStatus, "pending");
+
+  for (const staleRaw of ["STALE", " stale "]) {
+    const staleEval = evaluatePlatformQuota(
+      "codex",
+      { status: staleRaw, updatedAt: now, data: { hourly: { remainingPercent: 80, resetAt: now + 3600 } } },
+      now,
+    );
+    assert.equal(staleEval.usable, true, `normalized '${staleRaw}' must stay usable`);
+    assert.equal(staleEval.quotaStatus, "stale");
+    assert.equal(staleEval.summaryStale, true, `normalized '${staleRaw}' must set summaryStale`);
+  }
+  const nonStringStatusEval = evaluatePlatformQuota(
+    "codex",
+    { status: ["available"], updatedAt: now, data: { hourly: { remainingPercent: 80, resetAt: now + 3600 } } },
+    now,
+  );
+  assert.equal(nonStringStatusEval.usable, false);
+  assert.equal(nonStringStatusEval.quotaStatus, "unknown");
+
+  // Credit flag evidence: omitted, null, empty, history-only, or unparsed providerUsage must NOT set creditFlagsKnown
+  const resetOnlyEval = evaluatePlatformQuota(
+    "codex",
+    { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 }, resetCreditsAvailable: 1 } },
+    now,
+  );
+  assert.equal(resetOnlyEval.creditFlagsKnown, false);
+  assert.equal(resetOnlyEval.creditFlagsOmitted, true);
+
+  for (const [label, extra] of [
+    ["credits-null", { credits: null }],
+    ["credits-empty", { credits: {} }],
+    ["extra-usage-null", { extraUsage: null }],
+    ["extra-usage-snake-null", { extra_usage: null }],
+    ["extra-history-only", { extraUsage: { usedCents: 500 } }],
+    ["unparsed-provider-usage", { providerUsage: { balance: 25 } }],
+    ["clear-plus-unverified-extra", { credits: { hasCredits: false, unlimited: false }, extraUsage: { usedCents: 500 } }],
+  ]) {
+    const ev = evaluatePlatformQuota(
+      "codex",
+      { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 }, ...extra } },
+      now,
+    );
+    assert.equal(ev.creditFlagsKnown, false, `${label} must keep creditFlagsKnown=false`);
+    assert.equal(ev.creditFlagsOmitted, false, `${label} must distinguish present unverified fields from omitted`);
+  }
+
+  // Conflicting extraUsage / extra_usage aliases preserve armed risk across Codex, Grok, Windsurf, Antigravity, Trae, MiniMaxCode, and dynamic platforms regardless of order; key-order-swapped identical aliases deduplicate
+  for (const [plat, baseData] of [
+    ["codex", { hourly: { remainingPercent: 0, resetAt: now + 3600 } }],
+    ["grok", { remainingPercent: 0, resetAt: now + 3600 }],
+    ["dyncli", { remainingPercent: 0, resetAt: now + 3600 }],
+    ["windsurf", { plan: { dailyRemainingPercent: 0 } }],
+    ["antigravity", { models: [{ name: "gemini-5h", remainingPercent: 0 }] }],
+    ["trae", { basic: { remaining: 0, total: 100 } }],
+    ["minimaxcode", { giftedRemaining: 0 }],
+  ]) {
+    for (const aliasPair of [
+      { extraUsage: false, extra_usage: { enabled: true, remaining: 20 } },
+      { extraUsage: { enabled: true, remaining: 20 }, extra_usage: false },
+    ]) {
+      const aliasConflictEval = evaluatePlatformQuota(
+        plat,
+        { status: "available", updatedAt: now, data: { ...baseData, ...aliasPair } },
+        now,
+      );
+      assert.equal(aliasConflictEval.extraCredits.autoFallbackRisk, true, `${plat} must keep armed risk on alias conflict`);
+      assert.equal(aliasConflictEval.extraCredits.burnRiskActive, true, `${plat} must mark burnRiskActive on alias conflict`);
+      if (plat === "codex") assert.equal(aliasConflictEval.creditFlagsKnown, true);
+    }
+    const dedupEval = evaluatePlatformQuota(
+      plat,
+      {
+        status: "available",
+        updatedAt: now,
+        data: {
+          ...baseData,
+          extraUsage: { enabled: true, remaining: 20 },
+          extra_usage: { remaining: 20, enabled: true },
+        },
+      },
+      now,
+    );
+    assert.equal(dedupEval.extraCredits.items.length, 1, `${plat} must deduplicate key-order-swapped identical extraUsage aliases`);
+  }
+  const windsurfDualDedup = evaluatePlatformQuota(
+    "windsurf",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        plan: { dailyRemainingPercent: 0, flexCredits: { enabled: true, balance: 15 } },
+        flexCredits: { balance: 15, enabled: true },
+      },
+    },
+    now,
+  );
+  assert.equal(windsurfDualDedup.extraCredits.items.length, 1, "windsurf dual-source must deduplicate key-order-swapped identical objects");
+
+  // Malformed window containers fail closed across Codex, Copilot (with limited.*), Kiro/Qoder (with bonus), and MiniMaxCode
+  for (const [plat, malformedContainerData] of [
+    ["codex", { hourly: "invalid", weekly: { remainingPercent: 80, resetAt: now + 86400 } }],
+    ["github-copilot", { windows: { chat: "invalid", completions: { remainingPercent: 80 } }, limited: { chat: 10 } }],
+    ["kiro", { credits: "invalid", bonus: { balance: 10 } }],
+    ["qoder", { credits: ["invalid"], bonus: { balance: 10 } }],
+    ["minimaxcode", { remaining: "invalid", giftedRemaining: 0, purchasedRemaining: 10 }],
+  ]) {
+    const containerEval = evaluatePlatformQuota(plat, { status: "available", updatedAt: now, data: malformedContainerData }, now);
+    assert.equal(containerEval.usable, false, `${plat} malformed container must not be usable`);
+    assert.equal(containerEval.windowParseError, true, `${plat} malformed container must set windowParseError=true`);
+    assert.equal(containerEval.creditOnly, false, `${plat} malformed container must not classify as creditOnly`);
+  }
+
+  // Copilot, Kiro, and Qoder malformed primary window fields must NOT silently recover via fallback fields
+  for (const [plat, malformedData, validFallbackData] of [
+    [
+      "github-copilot",
+      { windows: { chat: { remainingPercent: "invalid", remaining: 1, entitlement: 10 } } },
+      { windows: { chat: { remaining: 1, entitlement: 10 } } },
+    ],
+    [
+      "kiro",
+      { credits: { usedPercent: "invalid", remaining: 5, total: 10 } },
+      { credits: { remaining: 5, total: 10 } },
+    ],
+    [
+      "qoder",
+      { credits: { usedPercent: "invalid", remaining: 5, total: 10 } },
+      { credits: { remaining: 5, total: 10 } },
+    ],
+  ]) {
+    const badEval = evaluatePlatformQuota(plat, { status: "available", updatedAt: now, data: malformedData }, now);
+    assert.equal(badEval.usable, false, `${plat} malformed window must not be usable`);
+    assert.equal(badEval.windowParseError, true, `${plat} malformed window must set windowParseError=true`);
+    const okEval = evaluatePlatformQuota(plat, { status: "available", updatedAt: now, data: validFallbackData }, now);
+    assert.equal(okEval.usable, true, `${plat} absent primary field must still allow valid fallback`);
+    assert.equal(okEval.windowParseError, undefined);
+  }
+
+  // Malformed window + Credits must NOT be misclassified as creditOnly
+  const brokenWindowWithCredits = evaluatePlatformQuota(
+    "codex",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        hourly: { remainingPercent: "invalid" },
+        credits: { hasCredits: true, balance: 20 },
+      },
+    },
+    now,
+  );
+  assert.equal(brokenWindowWithCredits.usable, false);
+  assert.equal(brokenWindowWithCredits.windowParseError, true);
+  assert.equal(brokenWindowWithCredits.creditOnly, false);
+
+  // providerUsage with quotaUnlimited:false alone or empty object must NOT synthesize creditOnly or clear risk
+  for (const pu of [{ quotaUnlimited: false }, {}]) {
+    const puEval = evaluatePlatformQuota(
+      "codex",
+      { status: "available", updatedAt: now, data: { providerUsage: pu } },
+      now,
+    );
+    assert.equal(puEval.creditOnly, false);
+    assert.equal(puEval.creditFlagsKnown, false);
+    assert.equal(puEval.usable, false);
+  }
+
+  // Window parse failure alongside another positive window sets windowParseError=true and usable=false
+  const partialParseEval = evaluatePlatformQuota(
+    "codex",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        hourly: { remainingPercent: "invalid" },
+        weekly: { remainingPercent: 60, resetAt: now + 86400 },
+        credits: { hasCredits: true, balance: 20 },
+      },
+    },
+    now,
+  );
+  assert.equal(partialParseEval.usable, false);
+  assert.equal(partialParseEval.windowParseError, true);
+
+  const explicitClearEval = evaluatePlatformQuota(
+    "codex",
+    {
+      status: "available",
+      updatedAt: now,
+      data: { hourly: { remainingPercent: 0, resetAt: now + 3600 }, credits: { hasCredits: false, unlimited: false, balance: 0 } },
+    },
+    now,
+  );
+  assert.equal(explicitClearEval.creditFlagsKnown, true);
+  assert.equal(explicitClearEval.extraCredits.autoFallbackRisk, false);
+
+  // Default redaction and --public-safe mask credentials & IDs across single-line, multiline single-value, consecutive-field, escaped, LF/CRLF, and truncated JSON errors
+  const multilineCredSamples = [
+    'quota failed: {"access_token":"plainLfSecret"\n    at refresh',
+    'quota failed: {"access_token":"plainLfUnterminated\n    at refresh',
+    'quota failed: {"access_token":"plainCrlfUnterminated\r\n    at refresh',
+    'quota failed: {"apiKey":"escaped\\"Part\n    at refresh',
+    'quota failed: {"password":"trailingSlash\\\n    at refresh',
+    'auth failed {"access_token":"secret_trunc_99',
+    'quota failed: {"access_token":"consecOne\n"apiKey":"consecTwo"}',
+    'quota failed: {"access_token":"consecCrlfOne\r\n"apiKey":"consecCrlfTwo\\\r\n"password":"consecCrlfThree"}',
+    'quota failed: {"access_token":"consecEsc\\"One\n"secret":"consecEscTwo\n"apiKey":"consecEscThree"}',
+    'quota failed: {"private_key":"pemFirstLine\npemMiddleSecret\npemLastLine"}',
+    'quota failed: {"private_key":"pemCrlfFirst\r\npemCrlfMiddle\r\npemCrlfLast","apiKey":"afterPemSecret"}',
+    'quota failed: {"private_key":"pemUntermFirst\npemUntermMiddle\npemUntermLast',
+    'quota failed: {"access_token":"multiEsc\\"First\nmultiEscSecond\\nstillSecret"}',
+    'mock_error: {"access_token":"firstConcat\n{"apiKey":"secondConcat"}',
+    'mock_error: {"access_token":"firstPrefixed\nresponse: {"password":"secondPrefixed"}',
+    'mock_error: {"access_token":"firstComma\n, "access_token":"secondComma"}',
+  ];
+  for (const sample of multilineCredSamples) {
+    const redactedDefault = redactSensitiveText(sample);
+    for (const secret of [
+      "plainLfSecret",
+      "plainLfUnterminated",
+      "plainCrlfUnterminated",
+      'escaped\\"Part',
+      "trailingSlash",
+      "secret_trunc_99",
+      "consecOne",
+      "consecTwo",
+      "consecCrlfOne",
+      "consecCrlfTwo",
+      "consecCrlfThree",
+      "consecEsc",
+      "consecEscTwo",
+      "consecEscThree",
+      "pemFirstLine",
+      "pemMiddleSecret",
+      "pemLastLine",
+      "pemCrlfFirst",
+      "pemCrlfMiddle",
+      "pemCrlfLast",
+      "afterPemSecret",
+      "pemUntermFirst",
+      "pemUntermMiddle",
+      "pemUntermLast",
+      "multiEsc",
+      "stillSecret",
+      "firstConcat",
+      "secondConcat",
+      "firstPrefixed",
+      "secondPrefixed",
+      "firstComma",
+      "secondComma",
+    ]) {
+      assert.ok(!redactedDefault.includes(secret), `redactSensitiveText leaked '${secret}' from '${sample}'`);
+    }
+  }
+  const scrubbedErr = sanitizePayloadForPublic({
+    creditRiskError: 'quota failed: {"accountId":"acct_private_9","userId":"user_private_9"}',
+    pureJsonError:
+      '{"accountId":"acct_json_7","userId":777888999,"access_token":"plainSynthToken","apiKey":"plainSynthApiKey","password":"plainSynthPass"}',
+    truncatedIdErr: 'usageLimitExceeded ... {"accountId":"acct_trunc_42',
+    multilineLfIdErr: 'quota failed: {"accountId":"acct_lf_11\n    at refresh',
+    multilineCrlfIdErr: 'quota failed: {"userId":"user_crlf_22\r\n    at refresh',
+    escapedIdErr: 'quota failed: {"accountId":"acct_esc\\"33\n    at refresh',
+    multilineSingleId: 'quota failed: {"accountId":"acct_multi_a\nacct_multi_b\nacct_multi_c"}',
+    multilinePemPublic: 'quota failed: {"private_key":"pubPem1\npubPem2\npubPem3","accountId":"acct_after_pem"}',
+    consecutiveIdsLf: 'quota failed: {"accountId":"acct_consec_1\n"userId":"user_consec_2"}',
+    consecutiveIdsCrlf: 'quota failed: {"accountId":"acct_consec_3\\\r\n"workspaceAccountId":"ws_consec_4\r\n"userId":"user_consec_5"}',
+    consecutiveCreds: 'quota failed: {"access_token":"pubConsec1\n"apiKey":"pubConsec2"}',
+    nextObjCred: 'mock_error: {"access_token":"pubObj1\n{"apiKey":"pubObj2"}',
+    prefixedObjCred: 'mock_error: {"access_token":"pubPref1\nresponse: {"password":"pubPref2"}',
+    commaObjCred: 'mock_error: {"access_token":"pubCom1\n, "access_token":"pubCom2"}',
+    nextObjId: 'mock_error: {"accountId":"acctObj1\n{"userId":"userObj2"}',
+    multilineCredErr: 'quota failed: {"access_token":"plainMultiCred\n    at refresh',
+    truncatedSecretErr: 'auth failed {"access_token":"secret_trunc_99',
+  });
+  const scrubbedStr = JSON.stringify(scrubbedErr);
+  for (const leaked of [
+    "acct_private_9",
+    "user_private_9",
+    "acct_json_7",
+    "777888999",
+    "plainSynthToken",
+    "plainSynthApiKey",
+    "plainSynthPass",
+    "acct_trunc_42",
+    "acct_lf_11",
+    "user_crlf_22",
+    "acct_esc",
+    "acct_multi_a",
+    "acct_multi_b",
+    "acct_multi_c",
+    "pubPem1",
+    "pubPem2",
+    "pubPem3",
+    "acct_after_pem",
+    "acct_consec_1",
+    "user_consec_2",
+    "acct_consec_3",
+    "ws_consec_4",
+    "user_consec_5",
+    "pubConsec1",
+    "pubConsec2",
+    "pubObj1",
+    "pubObj2",
+    "pubPref1",
+    "pubPref2",
+    "pubCom1",
+    "pubCom2",
+    "acctObj1",
+    "userObj2",
+    "plainMultiCred",
+    "secret_trunc_99",
+  ]) {
+    assert.ok(!scrubbedStr.includes(leaked), `sanitizePayloadForPublic leaked '${leaked}'`);
+  }
+
+  // isCodexRenewal compares Cockpit account IDs case-sensitively
+  const renewalActivity = {
+    current: { currentId: "AcctA" },
+    local: { email: "a@example.com", workspaceAccountId: "ws-a", planType: "team" },
+    auth: {
+      oauth: true,
+      loginAtMs: (now - 120) * 1000,
+      refreshedAtMs: (now - 5) * 1000,
+      mtimeMs: (now - 5) * 1000,
+    },
+  };
+  assert.equal(
+    isCodexRenewal(renewalActivity, null, { observedAtMs: (now - 10) * 1000, fromAccountId: "accta", fromEmail: "a@example.com" }),
+    false,
+  );
+  assert.equal(
+    isCodexRenewal(renewalActivity, null, { observedAtMs: (now - 10) * 1000, fromAccountId: "AcctA", fromEmail: "a@example.com" }),
+    true,
+  );
+
+  // Cross-platform host ancestor protection for cli_only & dynamic platforms without inheriting Grok aliases
+  for (const [plat, winExe, posixExe] of [
+    ["grok", "grok.exe", "grok"],
+    ["codebuddy_cn_cli", "codebuddy.exe", "codebuddy"],
+    ["dyncli", "dyncli.exe", "dyncli"],
+  ]) {
+    const winExeList = collectWindowsProbeExeNames(
+      plat,
+      { spec: PLATFORM_DESKTOP_SPECS[plat] || {} },
+      { desktopExe: "" },
+    );
+    assert.ok(winExeList.includes(winExe), `Windows probe list for '${plat}' must include '${winExe}'`);
+    if (plat === "dyncli") {
+      assert.ok(!winExeList.includes("grok.exe"), "dynamic platform must not inherit grok.exe");
+    }
+    if (plat === "grok") {
+      assert.ok(!winExeList.includes("dyncli.exe"), "grok must not include dyncli.exe");
+    }
+    for (const [hostPlatform, procObj] of [
+      ["win32", { pid: 6001, ppid: 1, name: winExe, exe: `C:\\Tools\\${winExe}`, cmd: winExe }],
+      ["linux", { pid: 6001, ppid: 1, name: posixExe, exe: `/usr/local/bin/${posixExe}`, cmd: posixExe }],
+      ["darwin", { pid: 6001, ppid: 1, name: posixExe, exe: `/opt/homebrew/bin/${posixExe}`, cmd: posixExe }],
+    ]) {
+      const cliSnap = snapshotPlatformDesktopInstances(
+        cockpitHome,
+        { platform: plat, desktopExe: "" },
+        {
+          includeStorePackages: false,
+          hostPlatform,
+          probeOverride: (launchCfg, probeOpts) => {
+            const wanted = new Set(collectWindowsProbeExeNames(plat, launchCfg, probeOpts));
+            const processes = hostPlatform === "win32"
+              ? [procObj].filter((p) => wanted.has(p.name.toLowerCase()))
+              : [procObj];
+            return {
+              ppidMap: new Map([[9999, 6001], [6001, 1]]),
+              ancestorPids: new Set([process.pid, 6001]),
+              processes,
+              storePackage: null,
+              probeError: null,
+            };
+          },
+        },
+      );
+      assert.equal(cliSnap.callerHostProtected, true, `${plat} on ${hostPlatform} must protect caller host ancestor`);
+      assert.deepEqual(cliSnap.protectedHostPids, [6001]);
+    }
+  }
+  // Reverse cross-platform isolation: grok ancestor does NOT protect dyncli, dyncli ancestor does NOT protect grok
+  for (const [targetPlat, otherExe] of [["dyncli", "grok.exe"], ["grok", "dyncli.exe"]]) {
+    const crossSnap = snapshotPlatformDesktopInstances(
+      cockpitHome,
+      { platform: targetPlat, desktopExe: "" },
+      {
+        includeStorePackages: false,
+        hostPlatform: "win32",
+        probeOverride: () => ({
+          ppidMap: new Map([[9999, 6002], [6002, 1]]),
+          ancestorPids: new Set([process.pid, 6002]),
+          processes: [{ pid: 6002, ppid: 1, name: otherExe, exe: `C:\\Tools\\${otherExe}`, cmd: otherExe }],
+          storePackage: null,
+          probeError: null,
+        }),
+      },
+    );
+    assert.equal(crossSnap.callerHostProtected, false, `${otherExe} ancestor must NOT block ${targetPlat}`);
+  }
+
+  // Deterministic zero-timer mixed platform_lock + identity conflict (isolated CODEX_HOME): verify all 3 signals AND 512-char prioritization
+  {
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = codexHome;
+    try {
+      clearLocalCodexAuth(codexHome);
+      const client = { cockpitDir: cockpitHome, wsPort: port, authToken: "test-tok" };
+      const mixOpts = {
+        platform: "codex",
+        subcommand: "switch",
+        strategy: "nearest-deadline",
+        timeoutMs: 3000,
+        observedAtMs: now * 1000,
+        currentExhausted: false,
+      };
+      scenario = {
+        accounts: [
+          { id: "mix_1", email: "m1@example.com", name: "M1", plan: "team", current: true },
+          { id: "mix_2", email: "m2@example.com", name: "M2", plan: "team", current: false },
+        ],
+        quotas: {
+          mix_1: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } } },
+          mix_2: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 80, resetAt: now + 3600 } } },
+        },
+      };
+      const start = readPlatformSwitchActivity(cockpitHome, "codex");
+      const snap = await loadPlatformStatus(client, mixOpts);
+      const targetRow = snap.rows.find((row) => row.id === "mix_2");
+      scenario.accounts[1].plan = "pro";
+      const observed = await observeSwitch(client, mixOpts, start, snap, {}, true, targetRow);
+      assert.equal(observed?.reason, "external_identity_mismatch");
+      for (const sig of ["platform_lock", "source_identity", "identity_unverified"]) {
+        assert.ok(observed.switchDetected?.signals?.includes(sig), `deterministic mixed output must include '${sig}'`);
+      }
+      const bounded = formatBoundedJson(observed, 512);
+      assert.ok(bounded.length <= 512, `bounded mixed output exceeded 512 chars: ${bounded.length}`);
+      const boundedJson = JSON.parse(bounded);
+      assert.equal(boundedJson.reason, "external_identity_mismatch");
+      assert.ok(boundedJson.switchDetected?.signals?.[0] !== "platform_lock", "must not mask identity conflict behind platform_lock");
+      assert.equal(boundedJson.switchDetected?.signalCount, 3);
+      assert.equal(boundedJson.switchDetected?.signalsTruncated, true);
+
+      // Verify 64-char dynamic platform stays <= 512 across longest retained first signals
+      for (const leadSig of ["source_identity", "identity_unverified", "summaries.last_used"]) {
+        const worst = {
+          ...observed,
+          platform: "p".repeat(64),
+          dryRun: true,
+          summaryStale: true,
+          switchDetected: {
+            ...observed.switchDetected,
+            signals: [leadSig, "platform_lock"],
+          },
+        };
+        const worstOut = formatBoundedJson(worst, 512);
+        assert.ok(worstOut.length <= 512, `64-char Stage 3 (${leadSig}) exceeded 512 chars: ${worstOut.length}`);
+        const worstJson = JSON.parse(worstOut);
+        assert.equal(worstJson.summaryStale, true);
+        assert.match(worstJson.remediation, /read-only.*continue.*Credits/i);
+      }
+    } finally {
+      clearLocalCodexAuth(codexHome);
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+    }
+  }
+  const grokErrSnap = snapshotPlatformDesktopInstances(
+    cockpitHome,
+    { platform: "grok", desktopExe: "" },
+    {
+      includeStorePackages: false,
+      probeOverride: () => ({
+        ppidMap: new Map(),
+        ancestorPids: new Set([process.pid]),
+        processes: [],
+        storePackage: null,
+        probeError: "Simulated grok probe error",
+      }),
+    },
+  );
+  assert.equal(grokErrSnap.processProbeError, "Simulated grok probe error");
+
+  if (!runCodexSubprocess) {
+    console.log("PASS Test 70: Guard boundaries (in-process subset)");
+    return;
+  }
+
+  // Real OS process-probe ancestor protection for dynamic platform matching current host runner executable
+  const hostDynPlatform = path.basename(process.execPath).toLowerCase().replace(/\.exe$/i, "");
+  if (/^[a-z0-9][a-z0-9_-]{0,63}$/.test(hostDynPlatform) && !PLATFORM_DESKTOP_SPECS[hostDynPlatform]) {
+    scenario = {
+      platforms: [...PLATFORMS, hostDynPlatform],
+      accounts: [
+        { id: "dyn_a", email: "da@example.com", name: "DA", plan: "pro", current: true },
+        { id: "dyn_b", email: "db@example.com", name: "DB", plan: "pro", current: false },
+      ],
+      quotas: {
+        dyn_a: { status: "available", updatedAt: now, data: { remainingPercent: 0, resetAt: now + 3600 } },
+        dyn_b: { status: "available", updatedAt: now, data: { remainingPercent: 80, resetAt: now + 3600 } },
+      },
+    };
+    commandTrace = [];
+    const dynHost = await runCli(
+      ["switch", "--platform", hostDynPlatform, "--ignore-running", "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(dynHost.code, 3);
+    assert.equal(dynHost.json.reason, "caller_host_session_active");
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+  }
+
+  // --max-chars 512 preserves creditRiskError=cockpit_omits_client_credit_flags even with resetCreditsAvailable=1
+  const rolloutPath = path.join(nestedSessionsDir, `rollout-${FIXTURE_ROLLOUT_TS}-70000000-0000-4000-8000-000000000070.jsonl`);
+  fs.writeFileSync(rolloutPath, JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }) + "\n");
+  scenario = {
+    accounts: [
+      { id: "codex_r70", email: "r70@example.com", name: "R70", plan: "team", current: true },
+      { id: "codex_r70b", email: "r70b@example.com", name: "R70B", plan: "team", current: false },
+    ],
+    quotas: {
+      codex_r70: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 }, resetCreditsAvailable: 1 } },
+      codex_r70b: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 90, resetAt: now + 3600 } } },
+    },
+  };
+  let r = await runCli(["switch", "--platform", "codex", "--max-chars", "512", "--dry-run"], envBase);
+  assert.equal(r.code, 3);
+  assert.ok(r.stdout.length <= 512);
+  assert.equal(r.json.reason, "sibling_sessions_still_running");
+  assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.equal(r.json.creditRiskError, "cockpit_omits_client_credit_flags");
+  assert.ok(!String(r.json.howToRetrieveFull || "").includes("--limit"));
+
+  // credits: null and extraUsage: null must report unknown/credit_flags_unverified instead of clear or omitted
+  for (const nullField of [{ credits: null }, { extraUsage: null }]) {
+    scenario.quotas.codex_r70 = {
+      status: "available",
+      updatedAt: now,
+      data: { hourly: { remainingPercent: 0, resetAt: now + 3600 }, ...nullField },
+    };
+    r = await runCli(["switch", "--platform", "codex", "--max-chars", "512", "--dry-run"], envBase);
+    assert.equal(r.code, 3);
+    assert.ok(r.stdout.length <= 512);
+    assert.equal(r.json.creditRiskStatus, "unknown");
+    assert.equal(r.json.creditRiskError, "credit_flags_unverified");
+  }
+
+  // Gate 1 with partial window parse failure + positive weekly window + armed Credits must return unknown (not clear)
+  scenario.quotas.codex_r70 = {
+    status: "available",
+    updatedAt: now,
+    data: {
+      hourly: { remainingPercent: "invalid" },
+      weekly: { remainingPercent: 60, resetAt: now + 86400 },
+      credits: { hasCredits: true, balance: 20 },
+    },
+  };
+  r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.equal(r.json.creditRiskError, "current_quota_unverified");
+
+  // Gate 1 with providerUsage: { quotaUnlimited: false } (no windows) returns unknown/current_quota_unverified
+  scenario.quotas.codex_r70 = {
+    status: "available",
+    updatedAt: now,
+    data: { providerUsage: { quotaUnlimited: false } },
+  };
+  r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.equal(r.json.creditRiskError, "current_quota_unverified");
+
+  // Valid JSON auth.json with corrupt tokens or leftover account_id triggers Gate 1 external_identity_changed with zero quota queries
+  scenario.quotas.codex_r70 = {
+    status: "available",
+    updatedAt: now,
+    data: {
+      hourly: { remainingPercent: 0, resetAt: now + 3600 },
+      credits: { hasCredits: false, unlimited: false, balance: 0 },
+    },
+  };
+  for (const badGate1Auth of [
+    JSON.stringify({ tokens: { id_token: "invalid-token", access_token: "invalid-token" } }),
+    JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "ws-a", id_token: "", access_token: "" } }),
+    JSON.stringify({ auth_mode: "chatgpt", tokens: { id_token: makeSyntheticJwt(["not-an-object"]), account_id: "ws-a" } }),
+  ]) {
+    fs.writeFileSync(path.join(codexHome, "auth.json"), badGate1Auth);
+    commandTrace = [];
+    r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+    assert.equal(r.code, 3);
+    assert.equal(r.json.creditRiskStatus, "unknown");
+    assert.equal(r.json.creditRiskError, "external_identity_changed");
+    assert.ok(!commandTrace.some((c) => c.startsWith("quota:")), "corrupt auth must block Gate 1 before querying quota");
+  }
+  clearLocalCodexAuth(codexHome);
+
+  // Identity unverified during drain gives explicit identity verification guidance
+  scenario.quotas.codex_r70 = {
+    status: "available",
+    updatedAt: now,
+    data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } },
+  };
+  scenario.accounts[0].current = false;
+  r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.equal(r.json.creditRiskError, "current_account_unidentified");
+  assert.match(r.json.remediation, /identity is unverified.*Verify live client account.*otherwise pause and report/i);
+  scenario.accounts[0].current = true;
+  fs.unlinkSync(rolloutPath);
+
+  // Codex rollout: huge (>120KB) record, oversized (>560KB) record, malformed line after task_complete, recovery, and 300-char public-safe error boundary
+  const hugeRollout = path.join(nestedSessionsDir, `rollout-${FIXTURE_ROLLOUT_TS}-70000000-0000-4000-8000-000000000071.jsonl`);
+  fs.writeFileSync(
+    hugeRollout,
+    JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }) + "\n" +
+      JSON.stringify({ type: "response_item", payload: { output: "X".repeat(120_000) } }) + "\n",
+  );
+  commandTrace = [];
+  r = await runCli(["switch", "--platform", "codex", "--no-restart-instances", "--allow-switch"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.reason, "sibling_sessions_still_running");
+  assert.equal(r.json.drainCheck.clearToSwitch, false);
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+
+  fs.writeFileSync(hugeRollout, JSON.stringify({ type: "response_item", payload: { output: "Y".repeat(560_000) } }) + "\n");
+  r = await runCli(["drain-check", "--platform", "codex"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.clearToSwitch, false);
+
+  fs.writeFileSync(
+    hugeRollout,
+    JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }) + "\n" +
+      '{"type":"event_msg","payload":{"type":"task_started"}\n',
+  );
+  r = await runCli(["drain-check", "--platform", "codex"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.clearToSwitch, false);
+  assert.equal(r.json.runningSessions[0].lastEvent, "malformed_jsonl_tail");
+
+  fs.appendFileSync(hugeRollout, JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }) + "\n");
+  r = await runCli(["drain-check", "--platform", "codex"], envBase);
+  assert.equal(r.code, 0);
+  assert.equal(r.json.clearToSwitch, true);
+
+  // Codex native rollout: error and stream_error with willRetry/will_retry=true keep running even with quota keywords, and each recovers on task_complete
+  for (const evType of ["error", "stream_error"]) {
+    for (const retryField of [{ willRetry: true }, { will_retry: true }]) {
+      fs.writeFileSync(
+        hugeRollout,
+        JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }) + "\n" +
+          JSON.stringify({ type: "event_msg", payload: { type: evType, message: "usageLimitExceeded", ...retryField } }) + "\n",
+      );
+      r = await runCli(["drain-check", "--platform", "codex"], envBase);
+      assert.equal(r.code, 3, `retryable ${evType} must stay running`);
+      assert.equal(r.json.clearToSwitch, false);
+
+      fs.appendFileSync(hugeRollout, JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }) + "\n");
+      r = await runCli(["drain-check", "--platform", "codex"], envBase);
+      assert.equal(r.code, 0, `retryable ${evType} must recover after task_complete`);
+      assert.equal(r.json.clearToSwitch, true);
+    }
+  }
+
+  const boundaryErr = `usageLimitExceeded ${"x".repeat(252)} {"accountId":"acct_private_9"}`;
+  fs.writeFileSync(
+    hugeRollout,
+    JSON.stringify({ type: "event_msg", payload: { type: "error", message: boundaryErr } }) + "\n",
+  );
+  r = await runCli(["drain-check", "--platform", "codex", "--public-safe"], envBase);
+  assert.equal(r.code, 0);
+  assert.ok(!r.stdout.includes("acct_private_9"), "public-safe must sanitize rollout error before 300-char slice");
+  fs.unlinkSync(hugeRollout);
+
+  // Claude session log: malformed trailing line after terminal assistant message blocks, subsequent terminal recovers
+  const claudeLog = path.join(claudeProjectsDir, "session-hardening-test.jsonl");
+  fs.writeFileSync(
+    claudeLog,
+    JSON.stringify({ type: "assistant", message: { stop_reason: "end_turn" } }) + "\n" + '{"type":"user"\n',
+  );
+  r = await runCli(["drain-check", "--platform", "claude_manager"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.clearToSwitch, false);
+  fs.appendFileSync(claudeLog, JSON.stringify({ type: "assistant", message: { stop_reason: "end_turn" } }) + "\n");
+  r = await runCli(["drain-check", "--platform", "claude_manager"], envBase);
+  assert.equal(r.code, 0);
+  assert.equal(r.json.clearToSwitch, true);
+  fs.unlinkSync(claudeLog);
+
+  // Internal OAuth auth.json conflicts (workspace mismatch, user_id conflict behind matching chatgpt_user_id, and top-level access_token email mismatch) with older mtime block Gate 1 (zero quota calls) and switch (zero writes)
+  const conflictAuthPath = path.join(codexHome, "auth.json");
+  const pastTime = now - 600;
+  scenario = {
+    accounts: [
+      { id: "codex_r70", email: "r70@example.com", workspaceAccountId: "ws-a", name: "R70", plan: "team", current: true },
+      { id: "codex_r70b", email: "r70b@example.com", workspaceAccountId: "ws-other", name: "R70B", plan: "team", current: false },
+    ],
+    quotas: {
+      codex_r70: {
+        status: "available",
+        updatedAt: now,
+        data: { hourly: { remainingPercent: 0, resetAt: now + 3600 }, credits: { hasCredits: false, unlimited: false, balance: 0 } },
+      },
+      codex_r70b: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 90, resetAt: now + 3600 } } },
+    },
+  };
+  const conflictAuthPayloads = [
+    {
+      label: "workspace-mismatch",
+      body: {
+        auth_mode: "chatgpt",
+        tokens: {
+          account_id: "ws-a",
+          id_token: makeSyntheticJwt({
+            email: "r70@example.com",
+            "https://api.openai.com/auth": { chatgpt_plan_type: "team", chatgpt_user_id: "user-conflict", chatgpt_account_id: "ws-b" },
+          }),
+          access_token: makeSyntheticJwt({
+            email: "r70@example.com",
+            "https://api.openai.com/auth": { chatgpt_plan_type: "team", chatgpt_user_id: "user-conflict", chatgpt_account_id: "ws-b" },
+          }),
+        },
+      },
+    },
+    {
+      label: "user_id-alias-conflict",
+      body: {
+        auth_mode: "chatgpt",
+        tokens: {
+          account_id: "ws-a",
+          id_token: makeSyntheticJwt({
+            email: "r70@example.com",
+            "https://api.openai.com/auth": { chatgpt_plan_type: "team", chatgpt_user_id: "user-a", user_id: "user-a", chatgpt_account_id: "ws-a" },
+          }),
+          access_token: makeSyntheticJwt({
+            email: "r70@example.com",
+            "https://api.openai.com/auth": { chatgpt_plan_type: "team", chatgpt_user_id: "user-a", user_id: "user-b", chatgpt_account_id: "ws-a" },
+          }),
+        },
+      },
+    },
+    {
+      label: "access-top-email-conflict",
+      body: {
+        auth_mode: "chatgpt",
+        tokens: {
+          account_id: "ws-a",
+          id_token: makeSyntheticJwt({
+            email: "r70@example.com",
+            "https://api.openai.com/auth": { chatgpt_plan_type: "team", chatgpt_user_id: "user-a", chatgpt_account_id: "ws-a" },
+          }),
+          access_token: makeSyntheticJwt({
+            email: "other@example.com",
+            "https://api.openai.com/auth": { chatgpt_plan_type: "team", chatgpt_user_id: "user-a", chatgpt_account_id: "ws-a" },
+          }),
+        },
+      },
+    },
+  ];
+  for (const { label, body } of conflictAuthPayloads) {
+    fs.writeFileSync(conflictAuthPath, JSON.stringify(body));
+    fs.utimesSync(conflictAuthPath, pastTime, pastTime);
+    fs.writeFileSync(rolloutPath, JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }) + "\n");
+    commandTrace = [];
+    r = await runCli(["switch", "--platform", "codex", "--from-workspace-id", "ws-a", "--dry-run"], envBase);
+    assert.equal(r.code, 3, `${label} must block Gate 1`);
+    assert.equal(r.json.creditRiskStatus, "unknown");
+    assert.equal(r.json.creditRiskError, "external_identity_changed");
+    assert.ok(!commandTrace.some((c) => c.startsWith("quota:")), `${label} must stop Gate 1 before quota read`);
+    fs.unlinkSync(rolloutPath);
+
+    commandTrace = [];
+    r = await runCli(
+      ["switch", "--platform", "codex", "--from-workspace-id", "ws-a", "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(r.code, 1, `${label} must block switch`);
+    assert.equal(r.json.reason, "external_identity_mismatch");
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")), `${label} must issue zero writes`);
+  }
+  clearLocalCodexAuth(codexHome);
+
+  // Corrupt, identity-empty, array-JWT, or leftover-account_id auth.json present before startup blocks write (zero writes), valid API key stays allowed
+  for (const badAuth of [
+    "{corrupt-json",
+    JSON.stringify({ tokens: { id_token: "invalid-token", access_token: "invalid-token" } }),
+    JSON.stringify({ tokens: {} }),
+    JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "ws-a", id_token: "", access_token: "" } }),
+    JSON.stringify({ auth_mode: "chatgpt", tokens: { id_token: makeSyntheticJwt(["not-an-object"]), account_id: "ws-a" } }),
+  ]) {
+    fs.writeFileSync(path.join(codexHome, "auth.json"), badAuth);
+    commandTrace = [];
+    r = await runCli(["switch", "--platform", "codex", "--no-restart-instances", "--allow-switch"], envBase);
+    assert.equal(r.code, 1);
+    assert.equal(r.json.reason, "external_identity_mismatch");
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+  }
+  fs.writeFileSync(
+    path.join(codexHome, "auth.json"),
+    JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-synthetic-apikey-0000000000000000" }),
+  );
+  r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+  assert.equal(r.code, 0);
+  assert.equal(r.json.wouldSwitchTo?.id, "codex_r70b");
+  clearLocalCodexAuth(codexHome);
+
+  // Case-only differing receipt accountId and unmatched --from-account-id without current marker both fail closed
+  scenario = {
+    accounts: [
+      { id: "AcctSrc", email: "src@example.com", name: "Src", plan: "team", current: true },
+      { id: "AcctDst", email: "dst@example.com", name: "Dst", plan: "team", current: false },
+    ],
+    quotas: {
+      AcctSrc: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } } },
+      AcctDst: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 90, resetAt: now + 3600 } } },
+    },
+    switchReceipt: { effect: "client_credentials_applied", accountId: "acctdst" },
+  };
+  r = await runCli(["switch", "--platform", "codex", "--no-restart-instances", "--allow-switch"], envBase);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.reason, "switch_receipt_unconfirmed");
+  assert.equal(r.json.postSwitchSyncHint, undefined);
+  scenario.switchReceipt = undefined;
+
+  scenario.accounts[0].current = false;
+  for (const unmatchedArgs of [
+    ["--from-account-id", "acctsrc"],
+    ["--from-email", "missing@example.com"],
+    ["--from-workspace-id", "ws-missing"],
+    ["--from-email", "missing@example.com", "--from-workspace-id", "ws-missing"],
+    ["--from-email", "missing@example.com", "--from-workspace-id", "ws-missing", "--to", "AcctDst"],
+  ]) {
+    commandTrace = [];
+    r = await runCli(
+      ["switch", "--platform", "codex", ...unmatchedArgs, "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(r.code, 1, `unmatched source (${unmatchedArgs.join(" ")}) must fail closed`);
+    assert.equal(r.json.reason, "external_identity_mismatch");
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")), "unmatched source must issue zero writes");
+  }
+
+  // Unrecognized quota status ("pending") with positive window blocks auto selection
+  scenario = {
+    accounts: [
+      { id: "codex_source", email: "source@example.com", name: "Source", plan: "team", current: true },
+      { id: "codex_pending", email: "pending@example.com", name: "Pending", plan: "team", current: false },
+    ],
+    quotas: {
+      codex_source: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } } },
+      codex_pending: { status: "pending", updatedAt: now, data: { hourly: { remainingPercent: 90, resetAt: now + 3600 } } },
+    },
+  };
+  r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+  assert.equal(r.code, 2);
+  assert.equal(r.json.reason, "quota_status_unverified");
+
+  // --mcp-log-dir handles top-level events, willRetry errors, recovery, and malformed tails
+  const mcpDir = path.join(tmpDir, "mcp_top_level_logs");
+  fs.mkdirSync(path.join(mcpDir, "th-done"), { recursive: true });
+  const mcpDoneFile = path.join(mcpDir, "th-done", "turn-1.jsonl");
+  fs.writeFileSync(
+    mcpDoneFile,
+    JSON.stringify({ method: "turn/started" }) + "\n" + JSON.stringify({ method: "turn/completed" }) + "\n",
+  );
+  r = await runCli(["drain-check", "--platform", "codex", "--mcp-log-dir", mcpDir], envBase);
+  assert.equal(r.code, 0);
+  assert.equal(r.json.clearToSwitch, true);
+
+  // Full 4x2 retry matrix across row / row.data / row.params / row.data.params × willRetry / will_retry, each verifying recovery on turn/completed
+  const mcpRetryFile = path.join(mcpDir, "th-done", "turn-1.jsonl");
+  const quotaErrObj = { error: { codexErrorInfo: "usageLimitExceeded", message: "limit" } };
+  const mcpRetryCases = [];
+  for (const key of ["willRetry", "will_retry"]) {
+    mcpRetryCases.push(
+      { method: "error", [key]: true, params: quotaErrObj },
+      { data: { method: "error", [key]: true, params: quotaErrObj } },
+      { method: "error", params: { [key]: true, ...quotaErrObj } },
+      { data: { method: "error", params: { [key]: true, ...quotaErrObj } } },
+    );
+  }
+  for (const errObj of mcpRetryCases) {
+    fs.writeFileSync(mcpRetryFile, JSON.stringify({ data: { method: "turn/started" } }) + "\n" + JSON.stringify(errObj) + "\n");
+    r = await runCli(["drain-check", "--platform", "codex", "--mcp-log-dir", mcpDir], envBase);
+    assert.equal(r.code, 3, `bridge retry case must stay running: ${JSON.stringify(errObj)}`);
+    assert.equal(r.json.clearToSwitch, false);
+
+    fs.appendFileSync(mcpRetryFile, JSON.stringify({ data: { method: "turn/completed" } }) + "\n");
+    r = await runCli(["drain-check", "--platform", "codex", "--mcp-log-dir", mcpDir], envBase);
+    assert.equal(r.code, 0, `bridge retry case must recover after turn/completed: ${JSON.stringify(errObj)}`);
+    assert.equal(r.json.clearToSwitch, true);
+  }
+
+  fs.appendFileSync(mcpRetryFile, '{"method":"turn/started"\n');
+  r = await runCli(["drain-check", "--platform", "codex", "--mcp-log-dir", mcpDir], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.clearToSwitch, false);
+
+  fs.writeFileSync(
+    mcpRetryFile,
+    JSON.stringify({ method: "turn/started" }) + "\n" + JSON.stringify({ method: "turn/completed" }) + "\n",
+  );
+  fs.mkdirSync(path.join(mcpDir, "th-unknown"), { recursive: true });
+  fs.writeFileSync(path.join(mcpDir, "th-unknown", "turn-2.jsonl"), JSON.stringify({ method: "custom/progress" }) + "\n");
+  r = await runCli(["drain-check", "--platform", "codex", "--mcp-log-dir", mcpDir], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.clearToSwitch, false);
+
+  // Max-length 64-char dynamic platform + dryRun + external_identity_mismatch + multi-signal + summaryStale stays strictly <= 512 stdout chars
+  const longPlat = "p".repeat(64);
+  scenario = {
+    platforms: [...PLATFORMS, longPlat],
+    accounts: [
+      { id: "lp_1", email: "lp1@example.com", name: "LP1", plan: "team", current: true },
+      { id: "lp_2", email: "lp2@example.com", name: "LP2", plan: "team", current: true },
+    ],
+    quotas: {
+      lp_1: { status: "STALE", updatedAt: now, data: { remainingPercent: 0, resetAt: now + 3600 } },
+      lp_2: { status: "available", updatedAt: now, data: { remainingPercent: 80, resetAt: now + 3600 } },
+    },
+  };
+  r = await runCli(
+    ["switch", "--platform", longPlat, "--ignore-running", "--from-account-id", "lp_other", "--max-chars", "512", "--dry-run"],
+    envBase,
+  );
+  assert.equal(r.code, 1);
+  assert.ok(r.stdout.length <= 512, `64-char platform Stage 3 stdout exceeded 512 chars: ${r.stdout.length}`);
+  assert.equal(r.json.reason, "external_identity_mismatch");
+  assert.equal(r.json.summaryStale, true);
+  assert.ok(r.json.switchDetected?.signalCount >= 2);
+  assert.equal(r.json.switchDetected?.signalsTruncated, true);
+  assert.match(r.json.remediation, /read-only.*continue.*Credits/i);
+  assert.match(r.json.remediation, /do not re-switch/i);
+
+  // Empty/unverified providerUsage without windows yields quota_status_unverified instead of credit-only no_usable_accounts
+  scenario = {
+    accounts: [
+      { id: "codex_pu0", email: "pu0@example.com", name: "PU0", plan: "team", current: true },
+      { id: "codex_pu1", email: "pu1@example.com", name: "PU1", plan: "team", current: false },
+    ],
+    quotas: {
+      codex_pu0: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } } },
+      codex_pu1: { status: "available", updatedAt: now, data: { providerUsage: { quotaUnlimited: false } } },
+    },
+  };
+  r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+  assert.equal(r.code, 2);
+  assert.equal(r.json.reason, "quota_status_unverified");
+
+  // windowParseError blocks full-pool Credit confirmation, excludes broken rows from accountsWithCreditsOnly, blocks --to --force-current, and still surfaces Gate 1 burn warning under --current-exhausted
+  for (const brokenData of [
+    { hourly: { remainingPercent: "invalid" }, credits: { hasCredits: true, balance: 20 } },
+    { hourly: { remainingPercent: "invalid" }, weekly: { remainingPercent: 0, resetAt: now + 86400 }, credits: { hasCredits: true, balance: 20 } },
+    { hourly: { remainingPercent: "invalid" }, resetCreditsAvailable: 2 },
+  ]) {
+    scenario = {
+      accounts: [
+        { id: "codex_wp0", email: "wp0@example.com", name: "WP0", plan: "team", current: true },
+        { id: "codex_wp1", email: "wp1@example.com", name: "WP1", plan: "team", current: false },
+      ],
+      quotas: {
+        codex_wp0: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 0, resetAt: now + 3600 } } },
+        codex_wp1: { status: "available", updatedAt: now, data: brokenData },
+      },
+    };
+    r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+    assert.equal(r.code, 2);
+    assert.equal(r.json.reason, "quota_status_unverified");
+    assert.equal(r.json.creditConfirmationRequired, false);
+    assert.equal(r.json.accountsWithCreditsOnly, undefined, "broken window account must not appear in accountsWithCreditsOnly");
+
+    commandTrace = [];
+    r = await runCli(
+      ["switch", "--platform", "codex", "--to", "codex_wp1", "--force-current", "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(r.code, 2);
+    assert.equal(r.json.reason, "explicit_target_unusable");
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")), "windowParseError target must issue zero writes even with --force-current");
+  }
+
+  // Gate 1 prioritizes armed burn warning when --current-exhausted + armed Credits coincide with a malformed window
+  scenario = {
+    accounts: [
+      { id: "codex_wp_armed", email: "wpa@example.com", name: "WPA", plan: "team", current: true },
+      { id: "codex_wp_other", email: "wpb@example.com", name: "WPB", plan: "team", current: false },
+    ],
+    quotas: {
+      codex_wp_armed: {
+        status: "available",
+        updatedAt: now,
+        data: { hourly: { remainingPercent: "invalid" }, credits: { hasCredits: true, balance: 20 } },
+      },
+      codex_wp_other: { status: "available", updatedAt: now, data: { hourly: { remainingPercent: 80, resetAt: now + 3600 } } },
+    },
+  };
+  fs.writeFileSync(rolloutPath, JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }) + "\n");
+  r = await runCli(["switch", "--platform", "codex", "--current-exhausted", "--dry-run"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.creditRiskStatus, "armed");
+  assert.equal(r.json.creditBurnWarning, true);
+  assert.equal(r.json.currentAccountExtraCredits?.burnRiskActive, true);
+  r = await runCli(["switch", "--platform", "codex", "--dry-run"], envBase);
+  assert.equal(r.code, 3);
+  assert.equal(r.json.creditRiskStatus, "unknown");
+  assert.equal(r.json.creditRiskError, "current_quota_unverified");
+  fs.unlinkSync(rolloutPath);
+
+  for (const [plat, badTargetData, exhaustedData] of [
+    [
+      "github-copilot",
+      { windows: { chat: { remainingPercent: "invalid", remaining: 1, entitlement: 10 } }, credits: { hasCredits: true, balance: 10 } },
+      { windows: { chat: { remainingPercent: 0 } } },
+    ],
+    [
+      "kiro",
+      { credits: { usedPercent: "invalid", remaining: 5, total: 10 }, bonus: { hasCredits: true, balance: 10 } },
+      { credits: { usedPercent: 100 } },
+    ],
+    [
+      "qoder",
+      { credits: { usedPercent: "invalid", remaining: 5, total: 10 }, bonus: { hasCredits: true, balance: 10 } },
+      { credits: { usedPercent: 100 } },
+    ],
+  ]) {
+    scenario = {
+      accounts: [
+        { id: `${plat}_0`, email: "x0@example.com", name: "X0", plan: "pro", current: true },
+        { id: `${plat}_1`, email: "x1@example.com", name: "X1", plan: "pro", current: false },
+      ],
+      quotas: {
+        [`${plat}_0`]: { status: "available", updatedAt: now, data: exhaustedData },
+        [`${plat}_1`]: { status: "available", updatedAt: now, data: badTargetData },
+      },
+    };
+    r = await runCli(["switch", "--platform", plat, "--ignore-running", "--dry-run"], envBase);
+    assert.equal(r.code, 2, `${plat} malformed window must block auto selection`);
+    assert.equal(r.json.reason, "quota_status_unverified");
+
+    commandTrace = [];
+    r = await runCli(
+      ["switch", "--platform", plat, "--ignore-running", "--to", `${plat}_1`, "--force-current", "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(r.code, 2, `${plat} malformed window must block forced --to`);
+    assert.equal(r.json.reason, "explicit_target_unusable");
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+
+    // Gate 1 on malformed current window returns unknown (tested via peekCurrentAccountRiskForGate1)
+    scenario.accounts[0].current = false;
+    scenario.accounts[1].current = true;
+    const gate1Risk = await peekCurrentAccountRiskForGate1(
+      { cockpitDir: cockpitHome, wsPort: port, authToken: "test-tok" },
+      { platform: plat, timeoutMs: 3000, currentExhausted: false },
+    );
+    assert.equal(gate1Risk.status, "unknown", `${plat} Gate 1 malformed window must return unknown`);
+    assert.equal(gate1Risk.reason, "current_quota_unverified");
+  }
+
+  // Forbidden target with original credits or extra_usage alias MUST set accountForbidden=true and be rejected even with --to --force-current (zero writes)
+  for (const creditPayload of [
+    { credits: { hasCredits: true, balance: 20 } },
+    { extra_usage: { enabled: true, remaining: 20 } },
+  ]) {
+    const agForbEval = evaluatePlatformQuota(
+      "antigravity",
+      {
+        status: "available",
+        updatedAt: now,
+        data: { forbidden: true, models: [{ name: "gemini-5h", remainingPercent: 80 }], ...creditPayload },
+      },
+      now,
+    );
+    assert.equal(agForbEval.accountForbidden, true, "antigravity forbidden account must set accountForbidden=true");
+    assert.equal(agForbEval.usable, false);
+    assert.equal(agForbEval.extraCredits.actionable, true);
+
+    scenario = {
+      accounts: [
+        { id: "fb_0", email: "fb0@example.com", name: "FB0", plan: "pro", current: true },
+        { id: "fb_1", email: "fb1@example.com", name: "FB1", plan: "pro", current: false },
+      ],
+      quotas: {
+        fb_0: { status: "available", updatedAt: now, data: { remainingPercent: 0, resetAt: now + 3600 } },
+        fb_1: {
+          status: "available",
+          updatedAt: now,
+          data: { forbidden: true, remainingPercent: 80, ...creditPayload },
+        },
+      },
+    };
+    commandTrace = [];
+    r = await runCli(
+      ["switch", "--platform", "grok", "--ignore-running", "--to", "fb_1", "--force-current", "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(r.code, 2, "forbidden target must be rejected under --force-current");
+    assert.equal(r.json.reason, "explicit_target_unusable");
+    assert.equal(r.json.targetAccount?.accountForbidden, true);
+    assert.ok(!commandTrace.some((c) => c.startsWith("switch:")), "forbidden target must issue zero writes");
+  }
+
+  // Grok and dynamic platforms: malformed packages container or elements alongside healthy summary fields block auto selection & forced --to (zero writes)
+  for (const plat of ["grok", "dyncli"]) {
+    for (const badPkgData of [
+      { remainingPercent: 80, packages: "invalid" },
+      { usedPercent: 20, packages: [null] },
+      { remaining: 4, total: 5, packages: [true] },
+    ]) {
+      const ev = evaluatePlatformQuota(plat, { status: "available", updatedAt: now, data: badPkgData }, now);
+      assert.equal(ev.usable, false, `${plat} malformed packages alongside summary must not be usable`);
+      assert.equal(ev.windowParseError, true, `${plat} malformed packages alongside summary must set windowParseError`);
+
+      scenario = {
+        platforms: [...PLATFORMS, "dyncli"],
+        accounts: [
+          { id: `${plat}_p0`, email: "gp0@example.com", name: "GP0", plan: "pro", current: true },
+          { id: `${plat}_p1`, email: "gp1@example.com", name: "GP1", plan: "pro", current: false },
+        ],
+        quotas: {
+          [`${plat}_p0`]: { status: "available", updatedAt: now, data: { remainingPercent: 0, resetAt: now + 3600 } },
+          [`${plat}_p1`]: { status: "available", updatedAt: now, data: { ...badPkgData, extra_usage: { enabled: true, remaining: 10 } } },
+        },
+      };
+      r = await runCli(["switch", "--platform", plat, "--ignore-running", "--dry-run"], envBase);
+      assert.equal(r.code, 2, `${plat} malformed packages must block auto selection`);
+      assert.equal(r.json.reason, "quota_status_unverified");
+
+      commandTrace = [];
+      r = await runCli(
+        ["switch", "--platform", plat, "--ignore-running", "--to", `${plat}_p1`, "--force-current", "--no-restart-instances", "--allow-switch"],
+        envBase,
+      );
+      assert.equal(r.code, 2, `${plat} malformed packages must block forced --to`);
+      assert.equal(r.json.reason, "explicit_target_unusable");
+      assert.ok(!commandTrace.some((c) => c.startsWith("switch:")), `${plat} malformed packages must issue zero writes`);
+    }
+  }
+
+  console.log("PASS Test 70: Guard boundaries (truncation, drain tail, CLI host guard, corrupt auth, ID case, unknown status, embedded JSON redaction, top-level bridge logs)");
+}
+
+async function testCockpitV169Adaptation(runFullCodexCli = true) {
+  // Test 71: Cockpit-Tools v1.6.9 protocol adaptation, receipt effects, new schemas, root JSON indexes, and CODEX_PROCESS_PROBE_FAILED recovery
+  // 71a: isValidSwitchReceipt accepts v1.6.9 client_started / cli_launch_dispatched / account_profile_prepared and rejects failures/mismatches
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: "c2", effect: "client_credentials_applied", warnings: [] }, "codex", "c2"), true);
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: "c2", effect: "client_started", warnings: [] }, "codex", "c2"), true);
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: "c2", effect: "cli_launch_dispatched", warnings: [] }, "codex", "c2"), true);
+  assert.equal(isValidSwitchReceipt({ platform: "t3code", accountId: "t2", effect: "client_started", warnings: [] }, "t3code", "t2"), true);
+  assert.equal(isValidSwitchReceipt({ platform: "windsurf", accountId: "w2", effect: "client_started", warnings: [] }, "windsurf", "w2"), true);
+  assert.equal(isValidSwitchReceipt({ platform: "grok", accountId: "g2", effect: "account_profile_prepared", warnings: [] }, "grok", "g2"), true);
+  assert.equal(isValidSwitchReceipt({ platform: "qoder_cn", accountId: "q2", effect: "cli_launch_dispatched", warnings: [] }, "qoder_cn", "q2"), true);
+  assert.equal(isValidSwitchReceipt({ platform: "t3code", accountId: "t2", effect: "failed", warnings: [] }, "t3code", "t2"), false);
+  assert.equal(isValidSwitchReceipt({ platform: "t3code", accountId: "wrong", effect: "client_started" }, "t3code", "t2"), false);
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: "c2", effect: "unknown" }, "codex", "c2"), false);
+
+  // 71b: v1.6.9 quota schema updates (gemini_desktop, t3code, codex quotaRemaining, windsurf overageBalanceMicros/flowCredits/windows, workbuddy addon/summary, codebuddy_cn rateLimit/unlimited)
+  const gdRatio = evaluatePlatformQuota(
+    "gemini_desktop",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        fiveHour: { remaining: 0, cap: 100, resetAt: now + 3600 },
+        weekly: { usedPercent: 40, resetAt: now + 86400 },
+        overageCreditsRemaining: 15.5,
+      },
+    },
+    now,
+  );
+  assert.equal(gdRatio.usable, false);
+  assert.equal(gdRatio.includedQuotaExhausted, true);
+  assert.equal(gdRatio.creditProtectionTriggered, true);
+  assert.equal(gdRatio.extraCredits.autoFallbackRisk, true);
+  assert.equal(gdRatio.extraCredits.burnRiskActive, true);
+
+  const gdClear = evaluatePlatformQuota(
+    "gemini_desktop",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        fiveHour: { usedPercent: 20, resetAt: now + 3600 },
+        overageCreditsRemaining: 0,
+      },
+    },
+    now,
+  );
+  assert.equal(gdClear.usable, true);
+  assert.equal(gdClear.extraCredits.actionable, false);
+  assert.equal(gdClear.extraCredits.autoFallbackRisk, false);
+
+  const codexProviderRem = evaluatePlatformQuota(
+    "codex",
+    { status: "available", updatedAt: now, data: { providerUsage: { quotaRemaining: 12.5, quotaLimit: 50 } } },
+    now,
+  );
+  assert.equal(codexProviderRem.usable, false);
+  assert.equal(codexProviderRem.creditOnly, true);
+  assert.equal(codexProviderRem.extraCredits.actionable, true);
+  assert.equal(codexProviderRem.extraCredits.autoFallbackRisk, true);
+
+  const codexProviderDepleted = evaluatePlatformQuota(
+    "codex",
+    { status: "available", updatedAt: now, data: { providerUsage: { quotaLimit: 50, quotaUsed: 50 } } },
+    now,
+  );
+  assert.equal(codexProviderDepleted.usable, false);
+  assert.equal(codexProviderDepleted.creditOnly, true);
+  assert.equal(codexProviderDepleted.extraCredits.actionable, false);
+
+  const wsOverage = evaluatePlatformQuota(
+    "windsurf",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        plan: {
+          promptCredits: { total: 500, used: 500 },
+          flowCredits: { total: 100, used: 20 },
+          overageBalanceMicros: 500_000,
+        },
+        resetDate: now + 3600,
+      },
+    },
+    now,
+  );
+  assert.equal(wsOverage.usable, false);
+  assert.equal(wsOverage.includedQuotaExhausted, true);
+  assert.equal(wsOverage.creditProtectionTriggered, true);
+  assert.equal(wsOverage.extraCredits.autoFallbackRisk, true);
+
+  const wsFallbackWin = evaluatePlatformQuota(
+    "windsurf",
+    {
+      status: "available",
+      updatedAt: now,
+      data: { windows: { chat: { remainingPercent: 65 } }, resetDate: now + 3600 },
+    },
+    now,
+  );
+  assert.equal(wsFallbackWin.usable, true);
+
+  const wbAddon = evaluatePlatformQuota(
+    "workbuddy",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        remainingCredits: 44,
+        packages: [
+          { name: "planBase", group: "planBase", total: 3000, remaining: 0, resetAtMs: (now + 3600) * 1000 },
+          { name: "addon", group: "addon", total: 100, remaining: 44, expiresAtMs: (now + 86400) * 1000 },
+        ],
+      },
+    },
+    now,
+  );
+  assert.equal(wbAddon.usable, false);
+  assert.equal(wbAddon.includedQuotaExhausted, true);
+  assert.equal(wbAddon.creditProtectionTriggered, true);
+  assert.equal(wbAddon.extraCredits.autoFallbackRisk, true);
+
+  const wbAddonOnly = evaluatePlatformQuota(
+    "workbuddy",
+    {
+      status: "available",
+      updatedAt: now,
+      data: {
+        remainingCredits: 44,
+        packages: [{ name: "addon", group: "addon", total: 100, remaining: 44 }],
+      },
+    },
+    now,
+  );
+  assert.equal(wbAddonOnly.usable, false);
+  assert.equal(wbAddonOnly.creditOnly, true);
+
+  const wbSummaryZero = evaluatePlatformQuota(
+    "workbuddy",
+    { status: "available", updatedAt: now, data: { remainingCredits: 0, packages: [] } },
+    now,
+  );
+  assert.equal(wbSummaryZero.usable, false);
+  assert.equal(wbSummaryZero.includedQuotaExhausted, true);
+
+  const cbUnlimited = evaluatePlatformQuota(
+    "codebuddy_cn",
+    {
+      status: "available",
+      updatedAt: now,
+      data: { unlimited: true, packages: [{ name: "pro", unlimited: true }] },
+    },
+    now,
+  );
+  assert.equal(cbUnlimited.usable, true);
+
+  const cbRateLimited = evaluatePlatformQuota(
+    "codebuddy_cn",
+    {
+      quota: {
+        status: "available",
+        updatedAt: now,
+        data: { remainingCredits: 100, packages: [{ name: "pro", total: 100, remaining: 100 }] },
+      },
+      rateLimit: { status: "rate_limited", entries: [{ status: "rate_limited", resetAtMs: (now + 1800) * 1000 }] },
+    },
+    now,
+  );
+  assert.equal(cbRateLimited.usable, false);
+  assert.equal(cbRateLimited.rateLimited, true);
+
+  const t3ZeroRem = evaluatePlatformQuota(
+    "t3code",
+    { status: "available", updatedAt: now, data: { remaining: 0, resetAt: now + 3600 } },
+    now,
+  );
+  assert.equal(t3ZeroRem.usable, false);
+  assert.equal(t3ZeroRem.includedQuotaExhausted, true);
+
+  // 71c: Root JSON index files (t3code_accounts.json & gemini_desktop_accounts.json)
+  const rootIdxDir = fs.mkdtempSync(path.join(tmpDir, "root-idx-"));
+  fs.writeFileSync(path.join(rootIdxDir, "t3code_accounts.json"), JSON.stringify({ current_account_id: "t3_active_1" }));
+  fs.writeFileSync(path.join(rootIdxDir, "gemini_desktop_accounts.json"), JSON.stringify({ schema_version: 1, current_account_id: "gd_active_1", accounts: {} }));
+  const t3Act = readPlatformSwitchActivity(rootIdxDir, "t3code");
+  const gdAct = readPlatformSwitchActivity(rootIdxDir, "gemini_desktop");
+  assert.equal(t3Act.current.currentId, "t3_active_1");
+  assert.equal(t3Act.current.source, "t3code_accounts.json");
+  assert.equal(gdAct.current.currentId, "gd_active_1");
+  assert.equal(gdAct.current.source, "gemini_desktop_accounts.json");
+
+  // 71d: server.json automation_features parsing via platforms --live
+  const serverJsonPath = path.join(cockpitHome, "server.json");
+  const origServerJson = fs.readFileSync(serverJsonPath, "utf8");
+  try {
+    fs.writeFileSync(
+      serverJsonPath,
+      JSON.stringify({
+        ws_port: port,
+        version: "1.6.9",
+        pid: process.pid,
+        auth_token: "test-tok",
+        automation_version: 1,
+        automation_features: ["client_actions_v1", "pelican_tests_v1"],
+        automation_switch_targets: ["codebuddy_cn_cli"],
+        automation_query_targets: ["codebuddy_cn_cli"],
+      }),
+    );
+    const liveRes = await runCli(["platforms", "--live"], envBase);
+    assert.equal(liveRes.code, 0);
+    assert.equal(liveRes.json.appVersion, "1.6.9");
+    assert.deepEqual(liveRes.json.automationFeatures, ["client_actions_v1", "pelican_tests_v1"]);
+  } finally {
+    fs.writeFileSync(serverJsonPath, origServerJson);
+  }
+
+  // 71e: v1.6.9 native client_started receipt succeeds end-to-end on t3code & grok (account_profile_prepared)
+  for (const [plat, eff] of [["t3code", "client_started"], ["grok", "account_profile_prepared"]]) {
+    scenario = {
+      accounts: [
+        { id: `${plat}_a`, email: "a@example.com", name: "A", plan: "pro", current: true },
+        { id: `${plat}_b`, email: "b@example.com", name: "B", plan: "pro", current: false },
+      ],
+      quotas: {
+        [`${plat}_a`]: buildSampleQuotaForPlatform(plat, "exhausted", now),
+        [`${plat}_b`]: buildSampleQuotaForPlatform(plat, "healthy", now),
+      },
+      switchReceipt: { platform: plat, accountId: `${plat}_b`, effect: eff, warnings: [] },
+    };
+    const res = await runCli(
+      ["switch", "--platform", plat, "--ignore-running", "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(res.code, 0, `${plat} with effect=${eff} must succeed`);
+    assert.equal(res.json.switched, true);
+    assert.equal(res.json.cockpitReceipt?.effect, eff);
+  }
+
+  // 71f: switch_busy maps to external_switch_detected (cockpit_switch_busy) with zero retries
+  {
+    let switchCalls = 0;
+    scenario = {
+      accounts: [
+        { id: "grok_busy_a", email: "a@example.com", name: "A", plan: "pro", current: true },
+        { id: "grok_busy_b", email: "b@example.com", name: "B", plan: "pro", current: false },
+      ],
+      quotas: {
+        grok_busy_a: buildSampleQuotaForPlatform("grok", "exhausted", now),
+        grok_busy_b: buildSampleQuotaForPlatform("grok", "healthy", now),
+      },
+      onSwitch: () => {
+        switchCalls += 1;
+        const err = new Error("Another account switch is already in progress.");
+        err.code = "switch_busy";
+        throw err;
+      },
+    };
+    const res = await runCli(
+      ["switch", "--platform", "grok", "--ignore-running", "--no-restart-instances", "--allow-switch"],
+      envBase,
+    );
+    assert.equal(res.code, 1);
+    assert.equal(res.json.switched, false);
+    assert.equal(res.json.reason, "external_switch_detected");
+    assert.deepEqual(res.json.switchDetected?.signals, ["cockpit_switch_busy"]);
+    assert.equal(switchCalls, 1, "switch_busy must never retry");
+  }
+
+  if (runFullCodexCli) {
+    // 71g: Transient CODEX_PROCESS_PROBE_FAILED with verified zero write retries and succeeds on attempt 2
+    clearLocalCodexAuth(codexHome);
+    writeLocalCodexAuth(codexHome, {
+      email: "probe-a@example.com",
+      planType: "plus",
+      userId: "user-probe-a",
+      workspaceAccountId: "00000000-0000-4000-8000-000000000711",
+    });
+    const authObservedMs = Date.now() + 50;
+    await delay(80);
+    let probeAttempts = 0;
+    scenario = {
+      accounts: [
+        { id: "codex_probe_a", email: "probe-a@example.com", name: "PA", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000711", current: true },
+        { id: "codex_probe_b", email: "probe-b@example.com", name: "PB", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000712", current: false },
+      ],
+      quotas: {
+        codex_probe_a: buildSampleQuotaForPlatform("codex", "exhausted", now),
+        codex_probe_b: buildSampleQuotaForPlatform("codex", "healthy", now),
+      },
+      onSwitch: (cmd) => {
+        probeAttempts += 1;
+        if (probeAttempts === 1) {
+          const err = new Error("Cockpit Tools failed to complete operation");
+          err.code = "CODEX_PROCESS_PROBE_FAILED";
+          throw err;
+        }
+        return { platform: "codex", accountId: cmd.accountId, effect: "client_credentials_applied", warnings: [] };
+      },
+    };
+    let r = await runCli(
+      [
+        "switch",
+        "--platform",
+        "codex",
+        "--observed-at",
+        String(authObservedMs),
+        "--from-email",
+        "probe-a@example.com",
+        "--from-workspace-id",
+        "00000000-0000-4000-8000-000000000711",
+        "--no-restart-instances",
+        "--allow-switch",
+      ],
+      envBase,
+    );
+    assert.equal(r.code, 0, r.raw);
+    assert.equal(r.json.switched, true);
+    assert.equal(r.json.switchProbeRetries, 1);
+    assert.equal(probeAttempts, 2);
+
+    // 71h: Persistent CODEX_PROCESS_PROBE_FAILED exhausts bounded retries (3 total attempts) and fails cleanly with exit 3 + writeConfirmedAbsent:true
+    probeAttempts = 0;
+    scenario.onSwitch = () => {
+      probeAttempts += 1;
+      const err = new Error("Cockpit Tools failed to complete operation");
+      err.code = "CODEX_PROCESS_PROBE_FAILED";
+      throw err;
+    };
+    r = await runCli(
+      [
+        "switch",
+        "--platform",
+        "codex",
+        "--observed-at",
+        String(authObservedMs),
+        "--from-email",
+        "probe-a@example.com",
+        "--from-workspace-id",
+        "00000000-0000-4000-8000-000000000711",
+        "--no-restart-instances",
+        "--max-chars",
+        "512",
+        "--allow-switch",
+      ],
+      envBase,
+    );
+    assert.equal(r.code, 3, r.raw);
+    assert.equal(r.json.switched, false);
+    assert.equal(r.json.reason, "codex_process_probe_failed");
+    assert.equal(r.json.writeConfirmedAbsent, true);
+    assert.equal(r.json.switchProbeRetries, 2);
+    assert.equal(probeAttempts, 3);
+    assert.ok(r.raw.length <= 512, "tight --max-chars 512 must stay within budget");
+    assert.ok(typeof r.json.remediation === "string" && r.json.remediation.length > 0);
+
+    // 71i: CODEX_PROCESS_PROBE_FAILED WITH concurrent auth.json write MUST NOT retry (fails closed as switch_receipt_unconfirmed)
+    probeAttempts = 0;
+    scenario.onSwitch = () => {
+      probeAttempts += 1;
+      writeLocalCodexAuth(codexHome, {
+        email: "probe-b@example.com",
+        planType: "plus",
+        userId: "user-probe-b",
+        workspaceAccountId: "00000000-0000-4000-8000-000000000712",
+      });
+      const err = new Error("Cockpit Tools failed to complete operation");
+      err.code = "CODEX_PROCESS_PROBE_FAILED";
+      throw err;
+    };
+    r = await runCli(
+      [
+        "switch",
+        "--platform",
+        "codex",
+        "--observed-at",
+        String(authObservedMs),
+        "--from-email",
+        "probe-a@example.com",
+        "--from-workspace-id",
+        "00000000-0000-4000-8000-000000000711",
+        "--no-restart-instances",
+        "--allow-switch",
+      ],
+      envBase,
+    );
+    assert.equal(r.code, 1, r.raw);
+    assert.equal(r.json.switched, false);
+    assert.equal(r.json.reason, "switch_receipt_unconfirmed");
+    assert.equal(probeAttempts, 1, "mutated auth.json during probe failure must abort retries immediately");
+
+    // 71j: CODEX_SWITCH_AUTH_REQUIRED with zero write returns target_reauth_required without retrying
+    writeLocalCodexAuth(codexHome, {
+      email: "probe-a@example.com",
+      planType: "plus",
+      userId: "user-probe-a",
+      workspaceAccountId: "00000000-0000-4000-8000-000000000711",
+    });
+    const reauthObservedMs = Date.now() + 50;
+    await delay(80);
+    probeAttempts = 0;
+    scenario.onSwitch = () => {
+      probeAttempts += 1;
+      const err = new Error("Re-authorization required");
+      err.code = "CODEX_SWITCH_AUTH_REQUIRED";
+      throw err;
+    };
+    r = await runCli(
+      [
+        "switch",
+        "--platform",
+        "codex",
+        "--observed-at",
+        String(reauthObservedMs),
+        "--from-email",
+        "probe-a@example.com",
+        "--from-workspace-id",
+        "00000000-0000-4000-8000-000000000711",
+        "--no-restart-instances",
+        "--allow-switch",
+      ],
+      envBase,
+    );
+    assert.equal(r.code, 1, r.raw);
+    assert.equal(r.json.switched, false);
+    assert.equal(r.json.reason, "target_reauth_required");
+    assert.equal(r.json.writeConfirmedAbsent, true);
+    assert.equal(probeAttempts, 1);
+
+    // 71k: External switch occurring between attempt 1 probe failure and retry aborts retry and fails closed as switch_receipt_unconfirmed
+    probeAttempts = 0;
+    let listCallsAfterErr = 0;
+    scenario = {
+      accounts: [
+        { id: "codex_probe_a", email: "probe-a@example.com", name: "PA", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000711", current: true },
+        { id: "codex_probe_b", email: "probe-b@example.com", name: "PB", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000712", current: false },
+      ],
+      quotas: {
+        codex_probe_a: buildSampleQuotaForPlatform("codex", "exhausted", now),
+        codex_probe_b: buildSampleQuotaForPlatform("codex", "healthy", now),
+      },
+      onCommand: (cmd) => {
+        if (probeAttempts === 1 && cmd.operation === "list" && ++listCallsAfterErr === 2) {
+          scenario.accounts[0].current = false;
+          scenario.accounts[1].current = true;
+          writeLocalCodexAuth(codexHome, {
+            email: "probe-b@example.com",
+            planType: "plus",
+            userId: "user-probe-b",
+            workspaceAccountId: "00000000-0000-4000-8000-000000000712",
+          });
+        }
+      },
+      onSwitch: () => {
+        probeAttempts += 1;
+        const err = new Error("Cockpit Tools failed to complete operation");
+        err.code = "CODEX_PROCESS_PROBE_FAILED";
+        throw err;
+      },
+    };
+    r = await runCli(
+      [
+        "switch",
+        "--platform",
+        "codex",
+        "--observed-at",
+        String(reauthObservedMs),
+        "--from-email",
+        "probe-a@example.com",
+        "--from-workspace-id",
+        "00000000-0000-4000-8000-000000000711",
+        "--no-restart-instances",
+        "--allow-switch",
+      ],
+      envBase,
+    );
+    assert.equal(r.code, 1, r.raw);
+    assert.equal(r.json.switched, false);
+    assert.equal(r.json.reason, "switch_receipt_unconfirmed");
+    assert.equal(probeAttempts, 1, "external switch during settle wait must abort retry with switch_receipt_unconfirmed");
+    assert.equal(listCallsAfterErr, 2, "verify List immediately after the error and again after settling");
+    clearLocalCodexAuth(codexHome);
+  }
+
+  // 71l: verifyNoWriteSince direct unit check and CockpitAutomationError code preservation
+  const errSample = new CockpitAutomationError("CODEX_PROCESS_PROBE_FAILED", "probe failed");
+  assert.equal(errSample.code, "CODEX_PROCESS_PROBE_FAILED");
+  assert.equal(errSample.message, "CODEX_PROCESS_PROBE_FAILED: probe failed");
+  const baseAct = readPlatformSwitchActivity(rootIdxDir, "t3code");
+  assert.equal(verifyNoWriteSince(rootIdxDir, "t3code", baseAct, { observedAtMs: Date.now() }).confirmedAbsent, true);
+  fs.writeFileSync(path.join(rootIdxDir, "t3code_accounts.json"), JSON.stringify({ current_account_id: "t3_active_2" }));
+  assert.equal(verifyNoWriteSince(rootIdxDir, "t3code", baseAct, { observedAtMs: Date.now() }).confirmedAbsent, false);
+
+  console.log("PASS Test 71: Cockpit-Tools v1.6.9 protocol, receipts, new schemas, root JSON indexes, and CODEX_PROCESS_PROBE_FAILED recovery verified");
+}
+
+async function testSwitchRecoveryAndPrivacy(runFullCodexCli = true) {
+  // Test 72: Strict fail-closed recovery boundaries, codebuddy_cn_cli operations, WorkBuddy addon isolation, Gemini macOS bundle ID, and composite JSON redaction
+  const recCodexHome = fs.mkdtempSync(path.join(tmpDir, "rec-codex-"));
+  const origCodexEnv = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = recCodexHome;
+  try {
+    // 72a: Strict verifyNoWriteSince catches history rollback, deleted summaries.last_used, index state mutation, and unrecognized history schema
+    const strictDir = fs.mkdtempSync(path.join(tmpDir, "strict-nowrite-"));
+    const histDbPath = path.join(strictDir, "switch_history.sqlite");
+    const acctDbPath = path.join(strictDir, "codex_accounts.sqlite");
+    const hdb = new DatabaseSync(histDbPath);
+    hdb.exec("CREATE TABLE history (sequence INTEGER, scope TEXT, timestamp TEXT); INSERT INTO history VALUES (1, 'codex', '2026-12-26 00:00:00');");
+    hdb.close();
+    const adb = new DatabaseSync(acctDbPath);
+    adb.exec("CREATE TABLE summaries (account_id TEXT, last_used INTEGER); INSERT INTO summaries VALUES ('a1', 1700000000), ('a2', 1700000001);");
+    adb.exec("CREATE TABLE account_index_state (singleton INTEGER, state TEXT); INSERT INTO account_index_state VALUES (1, '{\"current_id\":\"a1\",\"revision\":1}');");
+    adb.close();
+
+    const strictOpts = { observedAtMs: Date.now() + 60_000 };
+    const strictBase = readPlatformSwitchActivity(strictDir, "codex");
+    assert.equal(verifyNoWriteSince(strictDir, "codex", strictBase, strictOpts).confirmedAbsent, true);
+
+    // History timestamp rollback with same count & maxSeq -> MUST fail zero-write check
+    const hdbRoll = new DatabaseSync(histDbPath);
+    hdbRoll.exec("UPDATE history SET timestamp = '2025-01-01 00:00:00' WHERE sequence = 1;");
+    hdbRoll.close();
+    assert.equal(verifyNoWriteSince(strictDir, "codex", strictBase, strictOpts).confirmedAbsent, false);
+
+    // Restore history, then delete a summaries.last_used row -> MUST fail zero-write check
+    const hdbRestore = new DatabaseSync(histDbPath);
+    hdbRestore.exec("UPDATE history SET timestamp = '2026-12-26 00:00:00' WHERE sequence = 1;");
+    hdbRestore.close();
+    const adbDel = new DatabaseSync(acctDbPath);
+    adbDel.exec("DELETE FROM summaries WHERE account_id = 'a2';");
+    adbDel.close();
+    assert.equal(verifyNoWriteSince(strictDir, "codex", strictBase, strictOpts).confirmedAbsent, false);
+
+    // Restore summaries, then bump index revision while keeping current_id identical -> MUST fail zero-write check
+    const adbRestore = new DatabaseSync(acctDbPath);
+    adbRestore.exec("INSERT INTO summaries VALUES ('a2', 1700000001); UPDATE account_index_state SET state = '{\"current_id\":\"a1\",\"revision\":2}' WHERE singleton = 1;");
+    adbRestore.close();
+    assert.equal(verifyNoWriteSince(strictDir, "codex", strictBase, strictOpts).confirmedAbsent, false);
+
+    // Unrecognized history table schema -> MUST fail zero-write check
+    const badHistDir = fs.mkdtempSync(path.join(tmpDir, "bad-hist-"));
+    const badHdb = new DatabaseSync(path.join(badHistDir, "switch_history.sqlite"));
+    badHdb.exec("CREATE TABLE history (id INTEGER, payload TEXT);");
+    badHdb.close();
+    const badHistBase = readPlatformSwitchActivity(badHistDir, "codex");
+    assert.equal(verifyNoWriteSince(badHistDir, "codex", badHistBase, strictOpts).confirmedAbsent, false);
+
+    for (const [file, key, schema] of [
+      ["provider_current_accounts.sqlite", "providerCurrent", "CREATE TABLE current_refs (platform TEXT, ref TEXT)"],
+      ["codex_accounts.sqlite", "platformSqlite", "CREATE TABLE account_index_state (payload TEXT)"],
+      ["codex_accounts.sqlite", "platformSqlite", "CREATE TABLE summaries (account_id TEXT, payload TEXT)"],
+    ]) {
+      const dir = fs.mkdtempSync(path.join(tmpDir, "unknown-index-"));
+      const db = new DatabaseSync(path.join(dir, file));
+      try {
+        db.exec(schema);
+      } finally {
+        db.close();
+      }
+      const base = readPlatformSwitchActivity(dir, "codex");
+      assert.equal(base.strictState[key].schemaRecognized, false);
+      assert.equal(verifyNoWriteSince(dir, "codex", base, strictOpts).confirmedAbsent, false);
+    }
+
+    // A single snapshot must use each current-account row exactly once.
+    const unified = new DatabaseSync(path.join(strictDir, "provider_current_accounts.sqlite"));
+    try {
+      unified.exec("CREATE TABLE current_refs (platform TEXT, account_id TEXT); INSERT INTO current_refs VALUES ('codex','a1')");
+    } finally {
+      unified.close();
+    }
+    const originalPrepare = DatabaseSync.prototype.prepare;
+    const reads = { provider: 0, platform: 0, summaries: 0 };
+    try {
+      DatabaseSync.prototype.prepare = function (sql, ...args) {
+        if (/FROM current_refs\b/i.test(sql)) reads.provider++;
+        if (/FROM account_index_state\b/i.test(sql)) reads.platform++;
+        if (/FROM summaries\b/i.test(sql)) reads.summaries++;
+        return originalPrepare.call(this, sql, ...args);
+      };
+      const act = readPlatformSwitchActivity(strictDir, "codex");
+      assert.deepEqual(reads, { provider: 1, platform: 1, summaries: 1 });
+      assert.equal(act.current.currentId, "a1");
+      assert.equal(act.strictState.providerCurrent.currentId, act.current.currentId);
+      assert.equal(act.indexId, act.strictState.indexId);
+      assert.equal(act.strictState.platformSqlite.schemaRecognized, true);
+      assert.equal(act.auth, null, "the test must start with an isolated, empty Codex home");
+    } finally {
+      DatabaseSync.prototype.prepare = originalPrepare;
+    }
+
+    // 72b: executeSwitchWithRecovery unit matrix: unsettled settlement stops retry (calls=1, retries=0, exit 3);
+    // same-account OAuth renewal, history deletion, or post-wait read error during wait all fail closed with switch_receipt_unconfirmed (calls=1, exit 1)
+    const recDir = fs.mkdtempSync(path.join(tmpDir, "rec-unit-"));
+    const recHist = new DatabaseSync(path.join(recDir, "switch_history.sqlite"));
+    recHist.exec("CREATE TABLE history (sequence INTEGER, scope TEXT, timestamp TEXT); INSERT INTO history VALUES (1, 'codex', '2026-12-26 00:00:00');");
+    recHist.close();
+    const writeOauth = (accessTok) => {
+      const idJwt = makeSyntheticJwt({
+        email: "rec-a@example.com",
+        auth_time: now - 3600,
+        sid: "sid-rec-1",
+        "https://api.openai.com/auth": {
+          chatgpt_plan_type: "plus",
+          chatgpt_user_id: "user-rec-a",
+          chatgpt_account_id: "00000000-0000-4000-8000-000000000721",
+        },
+      });
+      const accJwt = makeSyntheticJwt({
+        email: "rec-a@example.com",
+        auth_time: now - 3600,
+        iat: now,
+        sid: "sid-rec-1",
+        "https://api.openai.com/auth": {
+          chatgpt_plan_type: "plus",
+          chatgpt_user_id: "user-rec-a",
+          chatgpt_account_id: "00000000-0000-4000-8000-000000000721",
+        },
+      });
+      fs.writeFileSync(
+        path.join(recCodexHome, "auth.json"),
+        JSON.stringify({
+          auth_mode: "chatgpt",
+          last_refresh: new Date().toISOString(),
+          tokens: {
+            id_token: idJwt,
+            access_token: `${accJwt}.${accessTok}`,
+            refresh_token: `rt-${accessTok}`,
+            account_id: "00000000-0000-4000-8000-000000000721",
+          },
+        }),
+      );
+    };
+    writeOauth("v1");
+    const recOpts = {
+      platform: "codex",
+      timeoutMs: 5_000,
+      ignoreRunning: true,
+      observedAtMs: Date.now() + 20,
+      fromEmail: "rec-a@example.com",
+      fromWorkspaceId: "00000000-0000-4000-8000-000000000721",
+    };
+    const recServer = { cockpitDir: recDir, wsPort: port, authToken: "test-tok" };
+    const recRows = [
+      { id: "c_a", email: "rec-a@example.com", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000721", current: true },
+      { id: "c_b", email: "rec-b@example.com", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000722", current: false },
+    ];
+    const recPreDesktop = { wasRunningBeforeSwitch: true, runningInstances: [{ pid: 999999 }] };
+
+    // Change disk, List or drain state at a specific step without relying on timers.
+    async function exerciseRecovery({
+      rows = recRows,
+      options = recOpts,
+      errorCode = "CODEX_PROCESS_PROBE_FAILED",
+      onDrain,
+      onSettle,
+      onRead,
+      onWrite,
+      succeedOn = 0,
+    } = {}) {
+      const liveRows = structuredClone(rows);
+      const snapshot = () => {
+        const copy = structuredClone(liveRows);
+        const activity = readPlatformSwitchActivity(recDir, "codex", copy);
+        return { rows: copy, activity, currentAccount: copy.find((r) => r.current) ?? null, localClientIdentity: activity.local };
+      };
+      let calls = 0;
+      let drains = 0;
+      let reads = 0;
+      let waits = 0;
+      const result = await executeSwitchWithRecovery({
+        server: recServer,
+        opts: options,
+        target: rows[1],
+        preSwitchDesktop: recPreDesktop,
+        preSwitchDesktopOut: recPreDesktop,
+        startActivity: readPlatformSwitchActivity(recDir, "codex"),
+        snap: snapshot(),
+        observe: async (_s, _o, _st, _sn, _d, _c, _t, stateOut) => {
+          stateOut.latest = snapshot();
+          return null;
+        },
+        checkDrain: async () => {
+          drains++;
+          onDrain?.(liveRows, drains);
+          return { clearToSwitch: true };
+        },
+        readSnapshot: async () => {
+          reads++;
+          onRead?.(liveRows, { calls, waits, reads });
+          return snapshot();
+        },
+        waitForSettlement: async () => {
+          waits++;
+          return onSettle?.(liveRows, waits) ?? { settled: true };
+        },
+        callAutomation: async (_server, cmd) => {
+          calls++;
+          onWrite?.(liveRows, calls);
+          if (calls === succeedOn) return { effect: "client_started", accountId: cmd.accountId };
+          throw new CockpitAutomationError(errorCode, "synthetic response");
+        },
+        isPidStillAlive: () => false,
+      });
+      return { result, calls, drains, reads, waits };
+    }
+    function assertUnconfirmed({ result, calls }, expectedCalls = 1) {
+      assert.equal(calls, expectedCalls);
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.payload.reason, "switch_receipt_unconfirmed");
+      assert.equal(result.payload.writeConfirmedAbsent, undefined);
+    }
+    for (const unsettled of [{ settled: false, probeError: "CIM error" }, { settled: false, orphanedChildCount: 1 }]) {
+      const { result: out, calls } = await exerciseRecovery({ onSettle: () => unsettled });
+      assert.equal(calls, 1, "unsettled settlement must never issue a retry");
+      assert.equal(out.kind, "response");
+      assert.equal(out.exitCode, 3);
+      assert.equal(out.payload.reason, "codex_process_probe_failed");
+      assert.equal(out.payload.switchProbeRetries, 0);
+      assert.equal(out.payload.writeConfirmedAbsent, true);
+      assert.equal(out.payload.desktopClosedBeforeFailure, true);
+      assert.deepEqual(out.payload.probeSettlement, unsettled);
+    }
+    assertUnconfirmed(await exerciseRecovery({ onSettle: () => { writeOauth("v2-rotated"); } }));
+    writeOauth("v1");
+    assertUnconfirmed(await exerciseRecovery({
+      onSettle() {
+        const db = new DatabaseSync(path.join(recDir, "switch_history.sqlite"));
+        try {
+          db.exec("DELETE FROM history");
+        } finally {
+          db.close();
+        }
+      },
+    }));
+    assertUnconfirmed(await exerciseRecovery({
+      onRead(_rows, state) {
+        if (state.waits) throw new Error("Cannot verify the Cockpit account index.");
+      },
+    }));
+
+    const changeCurrent = (rows) => {
+      rows[0].current = false;
+      rows[1].current = true;
+    };
+    const drainRace = await exerciseRecovery({
+      options: { ...recOpts, ignoreRunning: false },
+      onDrain: (rows, count) => { if (count === 2) changeCurrent(rows); },
+    });
+    assert.equal(drainRace.drains, 2);
+    assertUnconfirmed(drainRace);
+    const indexPath = path.join(recDir, "codex_accounts.json");
+    try {
+      const diskRace = await exerciseRecovery({
+        options: { ...recOpts, ignoreRunning: false },
+        onDrain: (_rows, count) => {
+          if (count === 2) fs.writeFileSync(indexPath, JSON.stringify({ current_id: "c_b" }));
+        },
+      });
+      assert.equal(diskRace.drains, 2);
+      assertUnconfirmed(diskRace);
+    } finally {
+      fs.rmSync(indexPath, { force: true });
+    }
+
+    const extraRow = { id: "c_other", email: "extra@example.com", current: false, plan: "plus" };
+    for (const mutate of [
+      (rows) => rows.pop(),
+      (rows) => rows.push({ ...extraRow, id: "c_new" }),
+      (rows) => rows.push({ ...extraRow, id: "c_b" }),
+      (rows) => { rows[2].providerUserId = "rebound"; },
+      (rows) => { rows[2].plan = "team"; },
+      (rows) => { rows[2].workspaceAccountId = "different"; },
+      (rows) => { rows[1].email = "changed@example.com"; },
+    ]) {
+      assertUnconfirmed(await exerciseRecovery({
+        rows: [...recRows, extraRow],
+        onSettle: (rows) => { mutate(rows); },
+      }));
+    }
+    const duplicate = await exerciseRecovery({ rows: [...recRows, { ...extraRow, id: "c_b" }] });
+    assertUnconfirmed(duplicate, 0);
+    const reordered = await exerciseRecovery({
+      onSettle: (rows) => { rows.reverse(); },
+      succeedOn: 2,
+    });
+    assert.equal(reordered.result.kind, "switched");
+    assert.equal(reordered.result.switchProbeRetries, 1);
+
+    // An explicit source can be the sole identity evidence, even without a current marker.
+    clearLocalCodexAuth(recCodexHome);
+    try {
+      const sourceMutation = await exerciseRecovery({
+        options: { platform: "codex", timeoutMs: 5000, ignoreRunning: true, observedAtMs: Date.now(), fromAccountId: "c_a" },
+        rows: recRows.map((row) => ({ ...row, current: false })),
+        onSettle: (rows) => { rows[0].email = "rebound@example.com"; },
+      });
+      assert.equal(sourceMutation.waits, 1);
+      assertUnconfirmed(sourceMutation);
+    } finally {
+      writeOauth("v1");
+    }
+
+    for (const fail of [false, true]) {
+      const alterList = (rows) => {
+        if (fail) throw new Error("List unavailable");
+        changeCurrent(rows);
+      };
+      assertUnconfirmed(await exerciseRecovery({
+        onSettle: () => ({ settled: false }),
+        onRead: (rows, state) => { if (state.waits) alterList(rows); },
+      }));
+      assertUnconfirmed(await exerciseRecovery({
+        onRead: (rows, state) => { if (state.calls === 3) alterList(rows); },
+      }), 3);
+      assertUnconfirmed(await exerciseRecovery({ errorCode: "CODEX_SWITCH_AUTH_REQUIRED", onRead: alterList }));
+      const busy = await exerciseRecovery({ errorCode: "switch_busy", onRead: alterList });
+      assert.equal(busy.calls, 1);
+      assert.equal(busy.result.payload.reason, "external_switch_detected");
+      const signals = busy.result.payload.switchDetected.signals;
+      assert.ok(signals.includes("cockpit_switch_busy"));
+      assert.ok(signals.includes(fail ? "identity_unverified" : "list.current"));
+      if (!fail) assert.ok(signals.includes("source_identity"));
+    }
+    const authRequired = await exerciseRecovery({ errorCode: "CODEX_SWITCH_AUTH_REQUIRED" });
+    assert.equal(authRequired.reads, 1);
+    assert.equal(authRequired.calls, 1);
+    assert.equal(authRequired.result.payload.reason, "target_reauth_required");
+    assert.equal(authRequired.result.payload.writeConfirmedAbsent, true);
+    const persistent = await exerciseRecovery();
+    assert.equal(persistent.calls, 3);
+    assert.equal(persistent.result.exitCode, 3);
+    assert.equal(persistent.result.payload.writeConfirmedAbsent, true);
+    assert.equal(persistent.result.payload.switchProbeRetries, 2);
+
+    const busyIndex = await exerciseRecovery({
+      errorCode: "switch_busy",
+      onWrite: () => fs.writeFileSync(indexPath, JSON.stringify({ current_id: "c_b" })),
+      onRead: () => { throw new Error("List unavailable"); },
+    });
+    assert.equal(busyIndex.calls, 1);
+    assert.equal(busyIndex.result.exitCode, 1);
+    assert.equal(busyIndex.result.payload.reason, "external_switch_detected");
+    for (const signal of ["cockpit_switch_busy", "current_id", "identity_unverified"]) {
+      assert.ok(busyIndex.result.payload.switchDetected.signals.includes(signal));
+    }
+  } finally {
+    if (origCodexEnv === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = origCodexEnv;
+  }
+
+  // 72c: Non-'error' payload.status ('pending', omitted, numeric) carrying CODEX_PROCESS_PROBE_FAILED NEVER retries
+  if (runFullCodexCli) {
+    clearLocalCodexAuth(codexHome);
+    writeLocalCodexAuth(codexHome, {
+      email: "status-a@example.com",
+      planType: "plus",
+      userId: "user-status-a",
+      workspaceAccountId: "00000000-0000-4000-8000-000000000723",
+    });
+    const stObservedMs = Date.now() + 50;
+    await delay(80);
+    for (const rawStatus of ["pending", undefined, 500]) {
+      let calls = 0;
+      scenario = {
+        accounts: [
+          { id: "codex_st_a", email: "status-a@example.com", name: "SA", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000723", current: true },
+          { id: "codex_st_b", email: "status-b@example.com", name: "SB", plan: "plus", workspaceAccountId: "00000000-0000-4000-8000-000000000724", current: false },
+        ],
+        quotas: {
+          codex_st_a: buildSampleQuotaForPlatform("codex", "exhausted", now),
+          codex_st_b: buildSampleQuotaForPlatform("codex", "healthy", now),
+        },
+        onSwitch: () => {
+          calls += 1;
+          const err = new Error("invalid status response");
+          err.code = "CODEX_PROCESS_PROBE_FAILED";
+          err.rawStatus = rawStatus;
+          throw err;
+        },
+      };
+      const res = await runCli(
+        [
+          "switch",
+          "--platform",
+          "codex",
+          "--observed-at",
+          String(stObservedMs),
+          "--from-email",
+          "status-a@example.com",
+          "--from-workspace-id",
+          "00000000-0000-4000-8000-000000000723",
+          "--no-restart-instances",
+          "--allow-switch",
+        ],
+        envBase,
+      );
+      assert.equal(res.code, 1, `rawStatus=${String(rawStatus)} must fail closed`);
+      assert.equal(res.json.reason, "switch_receipt_unconfirmed");
+      assert.equal(calls, 1, `rawStatus=${String(rawStatus)} must never retry`);
+    }
+    clearLocalCodexAuth(codexHome);
+  }
+
+  // 72d: codebuddy_cn_cli routes through dedicated v1.6.9 operations (list_codebuddy_cn_cli, codebuddy_cn_cli_quota, launch_codebuddy_cn_cli)
+  assert.deepEqual(buildPlatformCommand("list", "codebuddy_cn_cli"), { operation: "list_codebuddy_cn_cli" });
+  assert.deepEqual(buildPlatformCommand("quota", "codebuddy_cn_cli", { accountId: "cb1", refresh: true }), {
+    operation: "codebuddy_cn_cli_quota",
+    accountId: "cb1",
+    refresh: true,
+  });
+  assert.deepEqual(buildPlatformCommand("switch", "codebuddy_cn_cli", { accountId: "cb2" }), {
+    operation: "launch_codebuddy_cn_cli",
+    accountId: "cb2",
+  });
+  commandTrace = [];
+  scenario = {
+    accounts: [
+      { id: "cb_cli_1", email: "cb1@example.com", name: "CB1", plan: "pro", current: true },
+      { id: "cb_cli_2", email: "cb2@example.com", name: "CB2", plan: "pro", current: false },
+    ],
+    quotas: {
+      cb_cli_1: buildSampleQuotaForPlatform("codebuddy_cn_cli", "exhausted", now),
+      cb_cli_2: buildSampleQuotaForPlatform("codebuddy_cn_cli", "healthy", now),
+    },
+  };
+  let rCli = await runCli(["status", "--platform", "codebuddy_cn_cli"], envBase);
+  assert.equal(rCli.code, 0, rCli.raw);
+  assert.ok(commandTrace.includes("list_codebuddy_cn_cli:"));
+  assert.ok(commandTrace.includes("codebuddy_cn_cli_quota:cb_cli_1"));
+  commandTrace = [];
+  rCli = await runCli(["switch", "--platform", "codebuddy_cn_cli", "--ignore-running", "--allow-switch"], envBase);
+  assert.equal(rCli.code, 0, rCli.raw);
+  assert.equal(rCli.json.switched, true);
+  assert.equal(rCli.json.cockpitReceipt?.effect, "cli_launch_dispatched");
+  assert.ok(commandTrace.includes("launch_codebuddy_cn_cli:cb_cli_2"));
+
+  // 72e: WorkBuddy addon with malformed or missing remaining must NEVER promote remainingCredits into usable plan quota
+  for (const plat of ["workbuddy", "workbuddy_ai"]) {
+    for (const badAddon of [
+      { group: "addon", total: 100, remaining: "bad" },
+      { group: "addon", total: 100 },
+    ]) {
+      const ev = evaluatePlatformQuota(
+        plat,
+        { status: "available", updatedAt: now, data: { remainingCredits: 44, packages: [badAddon] } },
+        now,
+      );
+      assert.equal(ev.usable, false, `${plat} malformed/missing addon must not be usable`);
+      scenario = {
+        accounts: [
+          { id: `${plat}_0`, email: "wb0@example.com", name: "WB0", plan: "pro", current: true },
+          { id: `${plat}_1`, email: "wb1@example.com", name: "WB1", plan: "pro", current: false },
+        ],
+        quotas: {
+          [`${plat}_0`]: buildSampleQuotaForPlatform(plat, "exhausted", now),
+          [`${plat}_1`]: { status: "available", updatedAt: now, data: { remainingCredits: 44, packages: [badAddon] } },
+        },
+      };
+      commandTrace = [];
+      const resDry = await runCli(["switch", "--platform", plat, "--ignore-running", "--dry-run"], envBase);
+      assert.equal(resDry.code, 2);
+      assert.equal(resDry.json.reason, "quota_status_unverified");
+      const resForce = await runCli(
+        ["switch", "--platform", plat, "--ignore-running", "--to", `${plat}_1`, "--force-current", "--no-restart-instances", "--allow-switch"],
+        envBase,
+      );
+      assert.equal(resForce.code, 2);
+      assert.equal(resForce.json.reason, "explicit_target_unusable");
+      assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+    }
+  }
+
+  // 72f: Gemini Desktop macOS Bundle ID + exact .app path segment matching
+  const gdLaunchCfg = { spec: PLATFORM_DESKTOP_SPECS.gemini_desktop, configuredAppPath: null, isolatedUserDataDirs: new Set() };
+  const bundleReader = (bundleRoot) => {
+    if (bundleRoot === "/Applications/Gemini 2.app") return "com.google.GeminiMacOS";
+    if (bundleRoot === "/Applications/OtherGemini.app") return "com.example.OtherGemini";
+    return null;
+  };
+  const procOfficial = { pid: 101, ppid: 1, name: "Gemini", exe: "/Applications/Gemini.app/Contents/MacOS/Gemini", cmd: "/Applications/Gemini.app/Contents/MacOS/Gemini" };
+  const procRenamed = { pid: 102, ppid: 1, name: "Gemini", exe: "/Applications/Gemini 2.app/Contents/MacOS/Gemini", cmd: "/Applications/Gemini 2.app/Contents/MacOS/Gemini" };
+  const procOther = { pid: 103, ppid: 1, name: "Gemini", exe: "/Applications/OtherGemini.app/Contents/MacOS/Gemini", cmd: "/Applications/OtherGemini.app/Contents/MacOS/Gemini" };
+  assert.equal(isCliOrDaemonProcess("gemini_desktop", procOfficial, gdLaunchCfg, {}, "darwin", bundleReader), false);
+  assert.equal(isCliOrDaemonProcess("gemini_desktop", procRenamed, gdLaunchCfg, {}, "darwin", bundleReader), false);
+  assert.equal(isCliOrDaemonProcess("gemini_desktop", procOther, gdLaunchCfg, {}, "darwin", bundleReader), true);
+  assert.equal(isTargetPlatformHostAncestor("gemini_desktop", procRenamed, gdLaunchCfg, {}, "darwin", bundleReader), true);
+  assert.equal(isTargetPlatformHostAncestor("gemini_desktop", procOther, gdLaunchCfg, {}, "darwin", bundleReader), false);
+  const nested = "/Applications/Gemini 2.app/Contents/Frameworks/Helper.app";
+  const helper = { pid: 104, ppid: 1, name: "Helper", exe: nested + "/Contents/MacOS/Helper" };
+  const sidecar = { pid: 105, ppid: 1, name: "Reporter", exe: "/Applications/Gemini 2.app/Contents/MacOS/Reporter" };
+  const xpc = { pid: 106, ppid: 1, name: "Agent", exe: "/Applications/Gemini.app/Contents/XPCServices/Agent.xpc/Contents/MacOS/Agent" };
+  assert.equal(resolveMacAppBundleRoot(helper.exe), nested);
+  assert.equal(resolveMacAppBundleRoot(xpc.exe), null);
+  assert.equal(extractPosixExecutableFromCmd(procRenamed.cmd + " --launch"), procRenamed.exe);
+  assert.equal(extractPosixExecutableFromCmd('"' + procRenamed.exe + '" --launch'), procRenamed.exe);
+  const foreign = [helper, sidecar, xpc];
+  for (const tool of ["/usr/bin/lldb", "/usr/bin/vim", "/usr/bin/open"]) {
+    const cmd = tool + " " + procOfficial.exe;
+    const exe = extractPosixExecutableFromCmd(cmd);
+    assert.equal(exe, tool);
+    foreign.push({ pid: 104 + foreign.length, ppid: 1, name: path.posix.basename(tool), exe, cmd });
+  }
+  for (const proc of foreign) {
+    assert.equal(isCliOrDaemonProcess("gemini_desktop", proc, gdLaunchCfg, {}, "darwin", bundleReader), true);
+    assert.equal(isTargetPlatformHostAncestor("gemini_desktop", proc, gdLaunchCfg, {}, "darwin", bundleReader), false);
+    const explicitApp = { desktopExe: "/Applications/Gemini 2.app" };
+    assert.equal(isCliOrDaemonProcess("gemini_desktop", proc, gdLaunchCfg, explicitApp, "darwin", bundleReader), true);
+    assert.equal(isTargetPlatformHostAncestor("gemini_desktop", proc, gdLaunchCfg, explicitApp, "darwin", bundleReader), false);
+  }
+  const alternateMain = () => ({ bundleId: "com.google.GeminiMacOS", executable: "GeminiMain" });
+  assert.equal(isCliOrDaemonProcess("gemini_desktop", procRenamed, gdLaunchCfg, {}, "darwin", alternateMain), true);
+  assert.equal(isCliOrDaemonProcess("gemini_desktop", {
+    ...procRenamed, exe: procRenamed.exe + "Main",
+  }, gdLaunchCfg, {}, "darwin", alternateMain), false);
+  const gdSnap = snapshotPlatformDesktopInstances(
+    cockpitHome,
+    { platform: "gemini_desktop" },
+    {
+      hostPlatform: "darwin",
+      bundleIdReader: bundleReader,
+      probeOverride: () => ({
+        ppidMap: new Map([[102, 1], [103, 1]]),
+        ancestorPids: new Set(),
+        processes: [procRenamed, procOther, ...foreign],
+        storePackage: null,
+        probeError: null,
+      }),
+    },
+  );
+  assert.deepEqual(gdSnap.runningInstances.map((i) => i.pid), [102]);
+
+  // 72g: Embedded composite JSON credentials + chatgpt_user_id / truncated arrays scrubbed in default & --public-safe (including rollout drain-check)
+  const compositeMsg = 'usageLimitExceeded {"apiKeys":["fixture_001"],"credentials":{"value":"fixture_002"},"chatgpt_user_id":"fixture_003"}';
+  const defaultScrub = redactSensitiveText(compositeMsg);
+  assert.ok(!defaultScrub.includes("fixture_001"), "default redactSensitiveText must scrub apiKeys array");
+  assert.ok(!defaultScrub.includes("fixture_002"), "default redactSensitiveText must scrub credentials object");
+  const publicScrub = sanitizePayloadForPublic({ lastError: compositeMsg });
+  assert.ok(!publicScrub.lastError.includes("fixture_001"));
+  assert.ok(!publicScrub.lastError.includes("fixture_002"));
+  assert.ok(!publicScrub.lastError.includes("fixture_003"), "--public-safe must scrub chatgpt_user_id");
+  const unclosedMsg = 'usageLimitExceeded {"apiKeys":["fixture_004","fixture_005"],"credentials":{"value":"fixture_006"';
+  const unclosedScrub = redactSensitiveText(unclosedMsg);
+  assert.ok(!unclosedScrub.includes("fixture_004"));
+  assert.ok(!unclosedScrub.includes("fixture_006"));
+
+  const invalidIds = {
+    accountId: ["fixture_001"],
+    chatgpt_account_id: { value: "fixture_002" },
+    userId: ["fixture_003"],
+    thread_id: [{ part: "fixture_004" }],
+    accountIds: ["fixture_005"],
+    current_id: { nested: "fixture_006" },
+  };
+  const badIdsJson = JSON.stringify(invalidIds);
+  for (const value of [
+    invalidIds, badIdsJson, "usageLimitExceeded " + badIdsJson,
+    "upstream " + badIdsJson.slice(0, -3),
+    'error {"accountId":["fixture_001","fixture_005"',
+    'error {"chatgpt_account_id":{"value":"fixture_002"',
+    'error {"userId":[{"value":"fixture_003",\n"more":"fixture_005"',
+  ]) {
+    assert.doesNotMatch(JSON.stringify(sanitizePayloadForPublic({ lastError: value })), /fixture_00/);
+  }
+
+  scenario = {
+    accounts: [{ id: "source", current: true }, { id: "fixture_001", current: false }],
+    quotas: {
+      source: buildSampleQuotaForPlatform("grok", "exhausted", now),
+      fixture_001: buildSampleQuotaForPlatform("grok", "healthy", now),
+    },
+    switchReceipt: { effect: "client_started", ...invalidIds },
+  };
+  const badPublicReceipt = await runCli([
+    "switch", "--platform", "grok", "--ignore-running", "--no-restart-instances", "--allow-switch", "--public-safe",
+  ], envBase);
+  assert.equal(badPublicReceipt.code, 1);
+  assert.equal(badPublicReceipt.json.reason, "switch_receipt_unconfirmed");
+  assert.ok(badPublicReceipt.json.cockpitReceipt);
+  assert.doesNotMatch(badPublicReceipt.stdout + (badPublicReceipt.stderr || ""), /fixture_00/);
+
+  const rolloutComposite = path.join(nestedSessionsDir, `rollout-${FIXTURE_ROLLOUT_TS}-00000000-0000-4000-8000-000000000729.jsonl`);
+  fs.writeFileSync(
+    rolloutComposite,
+    JSON.stringify({ type: "event_msg", payload: { type: "error", willRetry: false, message: compositeMsg } }) + "\n",
+  );
+  try {
+    const dcPub = await runCli(["drain-check", "--platform", "codex", "--public-safe"], envBase);
+    assert.equal(dcPub.code, 0);
+    assert.ok(!dcPub.raw.includes("fixture_001"));
+    assert.ok(!dcPub.raw.includes("fixture_002"));
+    assert.ok(!dcPub.raw.includes("fixture_003"));
+  } finally {
+    fs.unlinkSync(rolloutComposite);
+  }
+
+  // 72h: CodeBuddy CN rate_limited blocks --to --force-current, omits from accountsWithCreditsOnly, and surfaces recoveryResetAt
+  const rlResetSec = now + 1800;
+  const rlEval = evaluatePlatformQuota(
+    "codebuddy_cn",
+    {
+      quota: {
+        status: "available",
+        updatedAt: now,
+        data: { packages: [{ name: "pro", total: 100, remaining: 0 }], credits: { enabled: true, balance: 50 } },
+      },
+      rateLimit: { status: "rate_limited", entries: [{ status: "rate_limited", resetAtMs: rlResetSec * 1000 }] },
+    },
+    now,
+  );
+  assert.equal(rlEval.usable, false);
+  assert.equal(rlEval.rateLimited, true);
+  assert.equal(rlEval.recoveryResetAt, rlResetSec);
+  scenario = {
+    accounts: [
+      { id: "cb_rl_0", email: "rl0@example.com", name: "RL0", plan: "pro", current: true },
+      { id: "cb_rl_1", email: "rl1@example.com", name: "RL1", plan: "pro", current: false },
+    ],
+    quotas: {
+      cb_rl_0: buildSampleQuotaForPlatform("codebuddy_cn", "exhausted", now),
+      cb_rl_1: {
+        quota: {
+          status: "available",
+          updatedAt: now,
+          data: { packages: [{ name: "pro", total: 100, remaining: 0 }], credits: { enabled: true, balance: 50 } },
+        },
+        rateLimit: { status: "rate_limited", entries: [{ status: "rate_limited", resetAtMs: rlResetSec * 1000 }] },
+      },
+    },
+  };
+  commandTrace = [];
+  const rlDry = await runCli(["switch", "--platform", "codebuddy_cn", "--ignore-running", "--dry-run"], envBase);
+  assert.equal(rlDry.code, 2);
+  assert.ok(!rlDry.json.accountsWithCreditsOnly?.some((a) => a.id === "cb_rl_1"));
+  const rlForce = await runCli(
+    ["switch", "--platform", "codebuddy_cn", "--ignore-running", "--to", "cb_rl_1", "--force-current", "--no-restart-instances", "--allow-switch"],
+    envBase,
+  );
+  assert.equal(rlForce.code, 2);
+  assert.equal(rlForce.json.reason, "explicit_target_unusable");
+  assert.ok(!commandTrace.some((c) => c.startsWith("switch:")));
+
+  // 72i: isValidSwitchReceipt rejects non-scalar ID fields (e.g. array/object/boolean/empty string)
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: ["c2"], effect: "client_started" }, "codex", "c2"), false);
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: { id: "c2" }, effect: "client_started" }, "codex", "c2"), false);
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: "", effect: "client_started" }, "codex", "c2"), false);
+  assert.equal(isValidSwitchReceipt({ platform: "codex", accountId: 42, effect: "client_started" }, "codex", "42"), true);
+  assert.equal(isValidSwitchReceipt({ effect: "client_started" }, "codex", "c2"), true);
+  for (const key of ["accountId", "account_id", "targetAccountId", "target_account_id", "switchedAccountId", "switched_account_id"]) {
+    for (const val of [null, undefined, false, {}, [], " "]) {
+      assert.equal(isValidSwitchReceipt({ effect: "client_started", accountId: "c2", [key]: val }, "codex", "c2"), false);
+    }
+  }
+
+  // 72j: Stage 3 512-char truncation preserves desktopClosedBeforeFailure without misleading --limit hint
+  const truncatedProbe = JSON.parse(
+    formatBoundedJson(
+      {
+        ok: false,
+        switched: false,
+        platform: "codex",
+        reason: "codex_process_probe_failed",
+        writeConfirmedAbsent: true,
+        switchProbeRetries: 2,
+        desktopClosedBeforeFailure: true,
+        remediation:
+          "Cockpit-Tools failed to probe Windows ChatGPT.exe processes before writing credentials (read-only verification confirmed no credentials were written). Check for elevated, hung, or exiting ChatGPT.exe processes or inspect Cockpit-Tools logs before retrying.",
+        error: "CODEX_PROCESS_PROBE_FAILED: " + "x".repeat(400),
+      },
+      512,
+    ),
+  );
+  assert.equal(truncatedProbe.reason, "codex_process_probe_failed");
+  assert.equal(truncatedProbe.writeConfirmedAbsent, true);
+  assert.equal(truncatedProbe.switchProbeRetries, 2);
+  assert.equal(truncatedProbe.desktopClosedBeforeFailure, true);
+  assert.notEqual(truncatedProbe.howToRetrieveFull, "Narrow with --limit.");
+
+  console.log("PASS Test 72: Strict post-error zero-write gates, codebuddy_cn_cli ops, WorkBuddy addon guard, Gemini bundle ID, composite JSON redaction, and receipt/truncation hardening verified");
+}
+
 try {
   const transportOnly = process.argv.includes("--transport-only");
-  if (!transportOnly) await testCreditGuards();
+  if (!transportOnly) {
+    await checkTestHost();
+    await testCreditGuards();
+  }
   await testCliTransport();
   await testSwitchRefresh();
   await testSwitchGuards();
@@ -3699,7 +6138,10 @@ try {
   await testDrainProcesses();
   await testPublicPaths();
   await testDualPlanAndCrossEmailSwitch(!transportOnly);
-  console.log(transportOnly ? "\nAll 29 targeted tests passed." : "\nAll 69 regression tests passed.");
+  await testGuardBoundaries(!transportOnly);
+  await testCockpitV169Adaptation(!transportOnly);
+  await testSwitchRecoveryAndPrivacy(!transportOnly);
+  console.log(transportOnly ? "\nAll 32 targeted tests passed." : "\nAll 72 regression tests passed.");
 } finally {
   for (const dir of denyDirsToRestore) {
     try {
